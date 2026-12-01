@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+.venv/
+.DS_Store
+
+models/*
+!models/README.md
+
+runtime/*
+!runtime/README.md
+
+outputs/*
+!outputs/.gitkeep

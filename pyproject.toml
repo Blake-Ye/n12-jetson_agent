@@ -1,0 +1,9 @@
+[project]
+name = "n12-jetson-agent"
+version = "0.1.0"
+description = "ReAct diagnostic agent for the N12 Jetson energy experiment"
+requires-python = ">=3.10"
+dependencies = []
+
+[tool.uv]
+package = false
