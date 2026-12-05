@@ -19,6 +19,8 @@ DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
 
 def _load_dotenv(env_path: Path | None = None) -> None:
     """Load KEY=VALUE pairs from `.env` without overriding existing environment variables."""
+    if os.getenv("N12_DISABLE_DOTENV") == "1":
+        return
     candidates = [env_path] if env_path is not None else [
         Path.cwd() / ".env",
         Path(__file__).resolve().parent.parent / ".env",

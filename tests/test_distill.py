@@ -542,3 +542,52 @@ def test_distill_cases_streams_and_flushes_jsonl_per_case(tmp_path: Path):
     assert summary == {"total": 2, "accepted": 2, "rejected": 0}
     assert flushed_lines_seen_during_case_2 == [1]
     assert len(out_jsonl.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_validate_distill_record_enforces_action_code_and_max_tool_calls():
+    rec = _sample_record()
+
+    ok_bad_action, reason_action = validate_distill_record(
+        rec, expected_status="memory_growth", expected_action_code="none"
+    )
+    assert not ok_bad_action
+    assert "action_code mismatch" in reason_action
+
+    ok_good_action, _ = validate_distill_record(
+        rec, expected_status="memory_growth", expected_action_code="inspect_memory", max_tool_calls=1
+    )
+    assert ok_good_action
+
+    ok_over_budget, reason_budget = validate_distill_record(rec, max_tool_calls=0)
+    assert not ok_over_budget
+    assert "tool_calls exceeded budget" in reason_budget
+
+
+def test_generate_cases_composite_multi_only_assigns_observable_faults():
+    import random
+    import sys
+
+    scripts_dir = str(Path(__file__).resolve().parent.parent / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import generate_cases
+
+    q = "Check GPU utilization/power alongside Jetson temperatures and fan speed."
+    checks = generate_cases._infer_checks_from_question(q)
+    assert checks == ["gpu_and_power", "jetson_status"]
+    observable = generate_cases._observable_scenarios_for_checks(checks)
+    assert set(observable) == {"healthy", "high_load", "thermal_warning"}
+    assert "memory_growth" not in observable
+    assert "service_unresponsive" not in observable
+
+    composite_bucket = next(b for b in generate_cases.BUCKETS if b.name == "composite_multi")
+    rng = random.Random(123)
+    for _ in range(30):
+        variants = generate_cases._make_snapshots_for_bucket(composite_bucket, rng, q)
+        assert len(variants) == 1
+        var = variants[0]
+        assert var["scenario"] in {"healthy", "high_load", "thermal_warning"}
+        assert var["max_tool_calls"] == 1
+        assert var["expected_action_code"] in {"none", "inspect_hardware"}
+        assert "gpu_and_power" in var["required_tools"]
+        assert "jetson_status" in var["required_tools"]

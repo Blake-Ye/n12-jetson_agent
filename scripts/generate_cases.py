@@ -194,6 +194,160 @@ def _call_deepseek_flash(
     return [str(x).strip() for x in items if isinstance(x, str) and x.strip()]
 
 
+_CHECK_TO_TOOL: dict[str, str] = {
+    "service_health": "get_service_health",
+    "process_memory": "get_process_memory_history",
+    "process_cpu": "get_process_cpu_history",
+    "gpu_and_power": "get_gpu_and_power",
+    "jetson_status": "get_jetson_status",
+    "top_processes": "get_top_processes",
+    "service_logs": "get_service_logs_tail",
+}
+
+_STATUS_TO_ACTION: dict[str, str] = {
+    "healthy": "none",
+    "info": "none",
+    "healthy|info": "none",
+    "service_unresponsive": "inspect_service",
+    "memory_growth": "inspect_memory",
+    "high_load": "inspect_hardware",
+    "thermal_warning": "inspect_hardware",
+    "unresolved": "collect_more_data",
+}
+
+
+def _expected_action_code(expected_status: str | None) -> str | None:
+    if expected_status is None:
+        return None
+    if expected_status in _STATUS_TO_ACTION:
+        return _STATUS_TO_ACTION[expected_status]
+    parts = [p.strip() for p in expected_status.split("|") if p.strip()]
+    actions = [_STATUS_TO_ACTION[p] for p in parts if p in _STATUS_TO_ACTION]
+    if not actions:
+        return None
+    unique = list(dict.fromkeys(actions))
+    return "|".join(unique)
+
+
+def _infer_checks_from_question(question: str) -> list[str]:
+    """Infer which atomic diagnostic checks a question explicitly asks for."""
+    q_low = question.lower()
+    checks: list[str] = []
+
+    if any(
+        k in q_low
+        for k in (
+            "service health",
+            "health endpoint",
+            "health check",
+            "http",
+            "reachable",
+            "reachability",
+            "服务健康",
+            "健康接口",
+        )
+    ):
+        checks.append("service_health")
+
+    if any(
+        k in q_low
+        for k in (
+            "process memory",
+            "process rss",
+            "process's rss",
+            "resident memory",
+            "memory trend",
+            "memory growth",
+            "rss trend",
+            "rss sample",
+            "rss reading",
+            "rss check",
+            "内存趋势",
+            "常驻内存",
+        )
+    ) or (re.search(r"\brss\b", q_low) and "top " not in q_low and "sorted by rss" not in q_low):
+        checks.append("process_memory")
+
+    if any(
+        k in q_low
+        for k in (
+            "process cpu",
+            "cpu trend",
+            "cpu sample",
+            "cpu usage",
+            "进程 cpu",
+            "进程cpu",
+        )
+    ) and not re.search(r"\btop\s+\d*\s*cpu", q_low) and "top processes" not in q_low:
+        checks.append("process_cpu")
+    elif "process cpu" in q_low or "cpu trend" in q_low:
+        checks.append("process_cpu")
+
+    if any(k in q_low for k in ("gpu", "power", "功耗", "显卡")):
+        checks.append("gpu_and_power")
+
+    if any(
+        k in q_low
+        for k in (
+            "jetson status",
+            "jetson system status",
+            "system status",
+            "overall jetson",
+            "thermal",
+            "temperature",
+            "overheating",
+            "heat",
+            "fan",
+            "disk",
+            "available memory",
+            "available system memory",
+            "nvme",
+            "板卡",
+            "温度",
+            "风扇",
+        )
+    ):
+        checks.append("jetson_status")
+
+    if any(
+        k in q_low
+        for k in (
+            "top process",
+            "top cpu",
+            "top memory",
+            "sorted by rss",
+            "most cpu",
+            "most ram",
+            "heaviest",
+            "memory-hungry",
+            "ram consumer",
+            "占用最高",
+        )
+    ) or re.search(r"\btop\s+\d+\b", q_low):
+        checks.append("top_processes")
+
+    if any(k in q_low for k in ("log", "logs", "日志")):
+        checks.append("service_logs")
+
+    # Preserve canonical order and deduplicate
+    return list(dict.fromkeys(checks))
+
+
+def _observable_scenarios_for_checks(checks: list[str]) -> list[str]:
+    """Return replay scenarios whose fault is actually observable in `checks`."""
+    observable = ["healthy"]
+    check_set = set(checks)
+    if "service_health" in check_set or "service_logs" in check_set:
+        observable.append("service_unresponsive")
+    if "process_memory" in check_set:
+        observable.append("memory_growth")
+    if check_set & {"gpu_and_power", "process_cpu", "top_processes"}:
+        observable.append("high_load")
+    if "jetson_status" in check_set:
+        observable.append("thermal_warning")
+    return observable
+
+
 def _make_snapshots_for_bucket(
     bucket: BucketSpec,
     rng: random.Random,
@@ -203,13 +357,24 @@ def _make_snapshots_for_bucket(
     q_low = question.lower()
 
     if bucket.name == "direct_reply_and_refusal":
-        return [{"scenario": "info", "expected_status": "info", "required_tools": [], "snapshot": None}]
+        return [
+            {
+                "scenario": "info",
+                "expected_status": "info",
+                "expected_action_code": "none",
+                "max_tool_calls": 0,
+                "required_tools": [],
+                "snapshot": None,
+            }
+        ]
 
     if bucket.name == "single_health":
         return [
             {
                 "scenario": "healthy",
                 "expected_status": "healthy|info",
+                "expected_action_code": "none",
+                "max_tool_calls": 1,
                 "required_tools": ["get_service_health"],
                 "snapshot": {
                     "get_service_health": {
@@ -222,6 +387,8 @@ def _make_snapshots_for_bucket(
             {
                 "scenario": "service_unresponsive",
                 "expected_status": "service_unresponsive",
+                "expected_action_code": "inspect_service",
+                "max_tool_calls": 1,
                 "required_tools": ["get_service_health"],
                 "snapshot": {
                     "get_service_health": {
@@ -243,6 +410,8 @@ def _make_snapshots_for_bucket(
             {
                 "scenario": "healthy",
                 "expected_status": "healthy|info",
+                "expected_action_code": "none",
+                "max_tool_calls": 1,
                 "required_tools": ["get_process_memory_history"],
                 "snapshot": {
                     "get_process_memory_history": {
@@ -255,6 +424,8 @@ def _make_snapshots_for_bucket(
             {
                 "scenario": "memory_growth",
                 "expected_status": "memory_growth",
+                "expected_action_code": "inspect_memory",
+                "max_tool_calls": 1,
                 "required_tools": ["get_process_memory_history"],
                 "snapshot": {
                     "get_process_memory_history": {
@@ -273,6 +444,8 @@ def _make_snapshots_for_bucket(
             {
                 "scenario": "healthy",
                 "expected_status": "healthy|info",
+                "expected_action_code": "none",
+                "max_tool_calls": 1,
                 "required_tools": ["get_process_cpu_history"],
                 "snapshot": {
                     "get_process_cpu_history": {
@@ -285,6 +458,8 @@ def _make_snapshots_for_bucket(
             {
                 "scenario": "high_load",
                 "expected_status": "high_load",
+                "expected_action_code": "inspect_hardware",
+                "max_tool_calls": 1,
                 "required_tools": ["get_process_cpu_history"],
                 "snapshot": {
                     "get_process_cpu_history": {
@@ -301,6 +476,8 @@ def _make_snapshots_for_bucket(
             {
                 "scenario": "healthy",
                 "expected_status": "healthy|info",
+                "expected_action_code": "none",
+                "max_tool_calls": 1,
                 "required_tools": ["get_gpu_and_power"],
                 "snapshot": {
                     "get_gpu_and_power": {
@@ -319,6 +496,8 @@ def _make_snapshots_for_bucket(
             {
                 "scenario": "high_load",
                 "expected_status": "high_load",
+                "expected_action_code": "inspect_hardware",
+                "max_tool_calls": 1,
                 "required_tools": ["get_gpu_and_power"],
                 "snapshot": {
                     "get_gpu_and_power": {
@@ -343,6 +522,8 @@ def _make_snapshots_for_bucket(
             {
                 "scenario": "healthy",
                 "expected_status": "healthy|info",
+                "expected_action_code": "none",
+                "max_tool_calls": 1,
                 "required_tools": ["get_jetson_status"],
                 "snapshot": {
                     "get_jetson_status": {
@@ -359,6 +540,8 @@ def _make_snapshots_for_bucket(
             {
                 "scenario": "thermal_warning",
                 "expected_status": "thermal_warning",
+                "expected_action_code": "inspect_hardware",
+                "max_tool_calls": 1,
                 "required_tools": ["get_jetson_status"],
                 "snapshot": {
                     "get_jetson_status": {
@@ -378,46 +561,110 @@ def _make_snapshots_for_bucket(
         if any(k in q_low for k in ("log", "error", "日志", "报错", "异常")):
             sc = rng.choice(["healthy", "service_unresponsive"])
             exp = "healthy|info" if sc == "healthy" else "service_unresponsive"
-            return [{"scenario": sc, "expected_status": exp, "required_tools": ["get_service_logs_tail"], "snapshot": None}]
+            return [
+                {
+                    "scenario": sc,
+                    "expected_status": exp,
+                    "expected_action_code": _expected_action_code(exp),
+                    "max_tool_calls": 1,
+                    "required_tools": ["get_service_logs_tail"],
+                    "snapshot": None,
+                }
+            ]
         sc = rng.choice(["healthy", "high_load"])
         exp = "healthy|info" if sc == "healthy" else "high_load"
-        return [{"scenario": sc, "expected_status": exp, "required_tools": ["get_top_processes"], "snapshot": None}]
+        return [
+            {
+                "scenario": sc,
+                "expected_status": exp,
+                "expected_action_code": _expected_action_code(exp),
+                "max_tool_calls": 1,
+                "required_tools": ["get_top_processes"],
+                "snapshot": None,
+            }
+        ]
 
     if bucket.name == "composite_multi":
-        sc = rng.choice(["healthy", "memory_growth", "high_load", "thermal_warning", "service_unresponsive"])
-        return [{"scenario": sc, "expected_status": sc, "required_tools": ["collect_service_diagnostics"], "snapshot": None}]
+        inferred_checks = _infer_checks_from_question(question)
+        observable = _observable_scenarios_for_checks(inferred_checks)
+        sc = rng.choice(observable)
+        exp = "healthy|info" if sc == "healthy" else sc
+        return [
+            {
+                "scenario": sc,
+                "expected_status": exp,
+                "expected_action_code": _expected_action_code(exp),
+                "max_tool_calls": 1,
+                "required_tools": ["collect_service_diagnostics", *inferred_checks],
+                "snapshot": None,
+            }
+        ]
 
     if bucket.name == "triage_multistep":
+        second_sc = rng.choice(["healthy", "memory_growth"])
+        second_exp = "healthy|info" if second_sc == "healthy" else "memory_growth"
+        second_tools = (
+            ["get_service_health", "get_process_memory_history"]
+            if second_sc == "memory_growth"
+            else ["get_service_health"]
+        )
         return [
             {
                 "scenario": "service_unresponsive",
                 "expected_status": "service_unresponsive",
+                "expected_action_code": "inspect_service",
+                "max_tool_calls": 1,
                 "required_tools": ["get_service_health"],
                 "snapshot": None,
             },
             {
-                "scenario": rng.choice(["healthy", "memory_growth"]),
-                "expected_status": None,
-                "required_tools": ["get_service_health"],
+                "scenario": second_sc,
+                "expected_status": second_exp,
+                "expected_action_code": _expected_action_code(second_exp),
+                "max_tool_calls": 3,
+                "required_tools": second_tools,
                 "snapshot": None,
             },
         ]
 
     # sampling_bounds_and_unresolved
-    if rng.random() < 0.35:
+    inferred_checks = _infer_checks_from_question(question)
+    primary_check = inferred_checks[0] if inferred_checks else "process_memory"
+    primary_tool = _CHECK_TO_TOOL[primary_check]
+    asks_unavailable = any(
+        k in q_low for k in ("unconfigured", "unavailable", "isn't configured", "not configured", "readable")
+    )
+    if asks_unavailable:
+        err_msg = (
+            "Service log path is unconfigured"
+            if primary_check == "service_logs"
+            else "Target PID is unconfigured"
+        )
         return [
             {
                 "scenario": "healthy",
                 "expected_status": "unresolved",
-                "required_tools": [],
+                "expected_action_code": "collect_more_data",
+                "max_tool_calls": 2,
+                "required_tools": [primary_tool],
                 "snapshot": {
-                    "get_process_memory_history": {"ok": False, "error": "Target PID is unconfigured"},
-                    "get_service_logs_tail": {"ok": False, "error": "Service log path is unconfigured"},
+                    primary_tool: {"ok": False, "error": err_msg},
                 },
             }
         ]
-    sc = rng.choice(["healthy", "memory_growth"])
-    return [{"scenario": sc, "expected_status": sc, "required_tools": ["get_process_memory_history"], "snapshot": None}]
+    observable = _observable_scenarios_for_checks([primary_check])
+    sc = rng.choice(observable)
+    exp = "healthy|info" if sc == "healthy" else sc
+    return [
+        {
+            "scenario": sc,
+            "expected_status": exp,
+            "expected_action_code": _expected_action_code(exp),
+            "max_tool_calls": 1,
+            "required_tools": [primary_tool],
+            "snapshot": None,
+        }
+    ]
 
 
 def _build_gen_prompt(bucket: BucketSpec, count: int, lang: str) -> str:
@@ -507,6 +754,9 @@ def generate_dataset(
                 exp = var["expected_status"]
                 if exp is None and var["scenario"] in ("healthy", "memory_growth"):
                     exp = var["scenario"]
+                exp_action = var.get("expected_action_code")
+                if exp_action is None:
+                    exp_action = _expected_action_code(exp)
                 group_cases.append(
                     {
                         "case_id": f"n12-{case_idx:05d}",
@@ -516,6 +766,8 @@ def generate_dataset(
                         "question": question,
                         "scenario": var["scenario"],
                         "expected_status": exp,
+                        "expected_action_code": exp_action,
+                        "max_tool_calls": var.get("max_tool_calls"),
                         "required_tools": var["required_tools"],
                         "snapshot": var["snapshot"],
                     }

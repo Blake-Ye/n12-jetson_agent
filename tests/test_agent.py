@@ -558,3 +558,33 @@ def test_agent_enforces_max_tool_calls_limit():
     assert record.failure["type"] == "UsageLimitExceeded"
 
 
+def test_agent_failure_preserves_retries_and_intermediate_events():
+    calls = {"n": 0}
+
+    def retry_then_limit_llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Invalid sample count triggers a PydanticAI tool-argument RetryPromptPart
+            return ModelResponse(parts=[ToolCallPart("get_process_memory_history", {"samples": 999})])
+        return ModelResponse(parts=[ToolCallPart("get_service_health", {})])
+
+    record = run_diagnostic(
+        question="Check service health and memory",
+        model=FunctionModel(retry_then_limit_llm),
+        model_name="fake",
+        telemetry=ReplayTelemetry("healthy"),
+        profile="base",
+        backend="test",
+        max_tool_calls=2,
+        max_requests=4,
+    )
+    assert record.outcome == "failed"
+    assert record.failure is not None
+    assert record.failure["type"] == "UsageLimitExceeded"
+    assert record.retries >= 1
+    assert record.prompt_tokens is not None and record.prompt_tokens > 0
+    assert record.completion_tokens is not None and record.completion_tokens > 0
+    assert len(record.events) > 2
+    assert any(ev.get("role") == "tool" for ev in record.events)
+
+

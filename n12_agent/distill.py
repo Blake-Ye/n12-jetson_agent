@@ -142,11 +142,25 @@ def _collect_evidence_and_tools(record: RunRecord) -> tuple[set[str], set[str], 
     return available_evidence_ids, called_tools, called_checks
 
 
+def _parse_allowed_values(raw: str | list[str] | tuple[str, ...] | None) -> set[str] | None:
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if cleaned:
+            return {part.strip() for part in cleaned.split("|") if part.strip()}
+    elif isinstance(raw, (list, tuple, set)):
+        cleaned_set = {str(item).strip() for item in raw if str(item).strip()}
+        if cleaned_set:
+            return cleaned_set
+    return None
+
+
 def validate_distill_record(
     record: RunRecord,
     expected_status: str | list[str] | tuple[str, ...] | None = None,
     required_tools: list[str] | None = None,
     allow_retries: bool = False,
+    expected_action_code: str | list[str] | tuple[str, ...] | None = None,
+    max_tool_calls: int | None = None,
 ) -> tuple[bool, str]:
     """Validate a teacher RunRecord for distillation quality and grounding."""
     if record.outcome not in _VALID_OUTCOMES:
@@ -162,24 +176,27 @@ def validate_distill_record(
         if _has_invalid_json_tool_call(record.events):
             return False, "assistant tool_call contains INVALID_JSON arguments"
 
-    allowed_statuses: set[str] | None = None
-    if isinstance(expected_status, str):
-        cleaned = expected_status.strip()
-        if cleaned:
-            allowed_statuses = {part.strip() for part in cleaned.split("|") if part.strip()}
-    elif isinstance(expected_status, (list, tuple, set)):
-        cleaned_set = {str(item).strip() for item in expected_status if str(item).strip()}
-        if cleaned_set:
-            allowed_statuses = cleaned_set
-
+    allowed_statuses = _parse_allowed_values(expected_status)
     if allowed_statuses is not None and record.diagnosis.status not in allowed_statuses:
         return (
             False,
             f"status mismatch: expected {sorted(allowed_statuses)!r}, got {record.diagnosis.status!r}",
         )
 
+    allowed_actions = _parse_allowed_values(expected_action_code)
+    if allowed_actions is not None and record.diagnosis.action_code not in allowed_actions:
+        return (
+            False,
+            f"action_code mismatch: expected {sorted(allowed_actions)!r}, got {record.diagnosis.action_code!r}",
+        )
+
     available_evidence_ids, called_tools, called_checks = _collect_evidence_and_tools(record)
     effective_tool_calls = max(record.tool_calls, len(record.observations), len(record.path))
+    if max_tool_calls is not None and effective_tool_calls > max_tool_calls:
+        return (
+            False,
+            f"tool_calls exceeded budget: max_tool_calls={max_tool_calls}, got {effective_tool_calls}",
+        )
     try:
         validate_diagnosis_evidence(
             diagnosis=record.diagnosis,
@@ -317,6 +334,9 @@ def distill_cases(
             case_id = case.get("case_id")
             group_id = case.get("group_id")
             expected_status = case.get("expected_status") or case.get("gold_status")
+            expected_action_code = case.get("expected_action_code") or case.get("gold_action_code")
+            raw_max_calls = case.get("max_tool_calls")
+            max_tool_calls = int(raw_max_calls) if raw_max_calls not in (None, "") else None
             case_backend = str(case.get("backend") or backend)
 
             try:
@@ -340,6 +360,8 @@ def distill_cases(
                 record,
                 expected_status=expected_status,
                 required_tools=required_tools,
+                expected_action_code=expected_action_code,
+                max_tool_calls=max_tool_calls,
             )
             if not ok:
                 rejected += 1

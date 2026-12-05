@@ -65,17 +65,18 @@ mkdir -p outputs
 在 Jetson Orin 上启动与 JetPack/CUDA 匹配的 `llama-server`（正式能效测量时请固定模型文件与 `llama.cpp` 版本，且同一时刻仅运行一个常驻模型服务）：
 
 ```bash
-llama-server -hf <Qwen3-GGUF-repo>:Q4_K_M \
-  --alias Qwen3-4B-Instruct-2507 --host 127.0.0.1 --port 8080 -c 4096 -np 1
+./scripts/start_server.sh
+# 默认启动 Qwen3-1.7B-Q4_K_M.gguf，监听 127.0.0.1:8080，CTX=4096，--jinja --reasoning-budget 0
 ```
 
-通过 `base`、`prompt`、`lora` 对比回放或读取 Jetson 实机只读遥测：
+通过 `base`、`prompt`、`lora` 对比回放或读取 Jetson 实机只读遥测（三组严格使用同一 `Qwen3-1.7B` 底座与同一 `8080` 端口，切换组别时替换模型服务）：
 
 ```bash
-# 合成回放对比三种 profile
-.venv/bin/python -m n12_agent "检查服务健康与内存增长" --backend local --profile base --scenario memory_growth --trace
-.venv/bin/python -m n12_agent "检查服务健康与内存增长" --backend local --profile prompt --scenario memory_growth --trace
-.venv/bin/python -m n12_agent "检查服务健康与内存增长" --backend local --profile lora --model Qwen3-1.7B-LoRA --model-port 8081 --scenario memory_growth --trace
+# 合成回放对比三种 profile（同一 1.7B 底座）
+.venv/bin/python -m n12_agent "Check service health and process RSS trend." --backend local --profile base --scenario memory_growth --trace
+.venv/bin/python -m n12_agent "Check service health and process RSS trend." --backend local --profile prompt --scenario memory_growth --trace
+# 切到 LoRA 合并后的 Qwen3-1.7B GGUF（仍监听 8080）后运行：
+.venv/bin/python -m n12_agent "Check service health and process RSS trend." --backend local --profile lora --scenario memory_growth --trace
 
 # 读取 Jetson 实机只读遥测
 .venv/bin/python -m n12_agent "检查当前服务健康和温度状态" \
@@ -98,10 +99,9 @@ llama-server -hf <Qwen3-GGUF-repo>:Q4_K_M \
 4. **学生 LoRA 训练与回本评估**：在工作站使用 Unsloth LoRA（`r=16`，2–3 epochs）微调 `Qwen3-1.7B`，导出 `Q4_K_M` GGUF 部署至 Orin CUDA `llama-server`，并在冻结测试集上与 `Qwen3-1.7B`（Base/Prompt）及 `Qwen3-4B-Instruct-2507` 对比推理能耗。
 
 ```bash
-export DEEPSEEK_API_KEY="sk-..."
 .venv/bin/python -m n12_agent \
-  --backend deepseek --model deepseek-v4.1-flash \
-  --distill-input data/distill_cases.jsonl \
+  --backend deepseek --model deepseek-flash \
+  --distill-input outputs/cases/train.jsonl \
   --distill-output outputs/qwen3_1.7b_sft.jsonl \
   --student-model Qwen3-1.7B
 ```

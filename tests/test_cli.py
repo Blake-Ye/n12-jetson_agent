@@ -229,7 +229,7 @@ def test_cli_error_exit_codes(tmp_path: Path):
         capture_output=True,
         text=True,
         check=False,
-        env={"PATH": "/usr/bin:/bin"},
+        env={"PATH": "/usr/bin:/bin", "N12_DISABLE_DOTENV": "1"},
     )
     assert proc_key.returncode == 1
     assert "DEEPSEEK_API_KEY" in proc_key.stderr

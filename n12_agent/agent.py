@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import Annotated, Any, Callable, Literal
 
 from pydantic import Field
-from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai import Agent, ModelRetry, RunContext, capture_run_messages
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.messages import (
     ModelMessage,
@@ -402,8 +402,10 @@ def run_diagnostic(
         request_limit=max_requests,
     )
     started = time.perf_counter()
+    captured: list[Any] = []
     try:
-        result = agent.run_sync(question, deps=deps, usage_limits=usage_limits)
+        with capture_run_messages() as captured:
+            result = agent.run_sync(question, deps=deps, usage_limits=usage_limits)
     except Exception as exc:
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
         observations = deps.sorted_observations()
@@ -416,6 +418,25 @@ def run_diagnostic(
             }
             for obs in observations
         ]
+        failure_retries = _count_retries(captured) if captured else 0
+        failure_events = (
+            _normalize_events(system_prompt, captured)
+            if captured
+            else [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": question},
+            ]
+        )
+        in_tokens = [
+            msg.usage.input_tokens
+            for msg in captured
+            if isinstance(msg, ModelResponse) and msg.usage.input_tokens is not None
+        ]
+        out_tokens = [
+            msg.usage.output_tokens
+            for msg in captured
+            if isinstance(msg, ModelResponse) and msg.usage.output_tokens is not None
+        ]
         return RunRecord(
             run_id=run_id,
             case_id=case_id,
@@ -427,19 +448,16 @@ def run_diagnostic(
             system_prompt_sha256=system_prompt_sha256,
             question=question,
             elapsed_ms=elapsed_ms,
-            prompt_tokens=None,
-            completion_tokens=None,
+            prompt_tokens=sum(in_tokens) if in_tokens else None,
+            completion_tokens=sum(out_tokens) if out_tokens else None,
             tool_calls=len(observations),
-            retries=0,
+            retries=failure_retries,
             outcome="failed",
             path=path,
             diagnosis=None,
             failure={"type": type(exc).__name__, "message": str(exc)},
             observations=observations,
-            events=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": question},
-            ],
+            events=failure_events,
         )
 
     elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
