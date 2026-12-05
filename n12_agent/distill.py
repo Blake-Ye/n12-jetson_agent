@@ -31,26 +31,81 @@ def _record_called_tool(
     data: dict[str, Any] | None,
     called_tools: set[str],
     called_checks: set[str],
+    *,
+    allow_failed_checks: bool = False,
 ) -> None:
     called_tools.add(tool_name)
     if tool_name in _TOOL_TO_CHECK:
         called_checks.add(_TOOL_TO_CHECK[tool_name])
         return
     if tool_name == "collect_service_diagnostics":
+        if isinstance(data, dict) and isinstance(data.get("checks"), dict):
+            for check, item in data["checks"].items():
+                if not isinstance(check, str) or not check:
+                    continue
+                if allow_failed_checks or (isinstance(item, dict) and item.get("ok") is True):
+                    called_checks.add(check)
+            return
         if isinstance(arguments, dict) and isinstance(arguments.get("checks"), list):
             for check in arguments["checks"]:
                 if isinstance(check, str) and check:
                     called_checks.add(check)
-        if isinstance(data, dict) and isinstance(data.get("checks"), dict):
-            for check in data["checks"]:
-                if isinstance(check, str) and check:
-                    called_checks.add(check)
+
+
+def _has_invalid_json_tool_call(events: list[dict[str, Any]]) -> bool:
+    for event in events:
+        if not isinstance(event, dict) or event.get("role") != "assistant":
+            continue
+        tool_calls = event.get("tool_calls")
+        if not isinstance(tool_calls, list):
+            continue
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function")
+            if not isinstance(fn, dict):
+                continue
+            args = fn.get("arguments")
+            if isinstance(args, str) and "INVALID_JSON" in args:
+                return True
+    return False
+
+
+def _find_failed_probes(record: RunRecord) -> list[str]:
+    failed: list[str] = []
+    obs_eids: set[str] = set()
+
+    for obs in record.observations:
+        obs_eids.add(obs.evidence_id)
+        if not obs.ok:
+            failed.append(f"{obs.tool}({obs.evidence_id})")
+            continue
+        if (
+            obs.tool == "collect_service_diagnostics"
+            and isinstance(obs.data, dict)
+            and isinstance(obs.data.get("checks"), dict)
+        ):
+            for check_name, item in obs.data["checks"].items():
+                if not (isinstance(item, dict) and item.get("ok") is True):
+                    failed.append(f"collect_service_diagnostics.{check_name}({obs.evidence_id})")
+
+    for step in record.path:
+        eid = step.get("evidence_id")
+        if isinstance(eid, str) and eid in obs_eids:
+            continue
+        if step.get("ok") is False:
+            tool = step.get("tool") or "unknown"
+            failed.append(f"{tool}({eid or 'unknown'})")
+
+    return failed
 
 
 def _collect_evidence_and_tools(record: RunRecord) -> tuple[set[str], set[str], set[str]]:
     evidence_status: dict[str, bool] = {}
     called_tools: set[str] = set()
     called_checks: set[str] = set()
+    allow_failed_checks = record.diagnosis is not None and record.diagnosis.status == "unresolved"
+    obs_eids = {obs.evidence_id for obs in record.observations}
 
     for step in record.path:
         eid = step.get("evidence_id")
@@ -58,11 +113,30 @@ def _collect_evidence_and_tools(record: RunRecord) -> tuple[set[str], set[str], 
             evidence_status[eid] = step.get("ok") is True
         tool = step.get("tool")
         if isinstance(tool, str) and tool:
-            _record_called_tool(tool, step.get("arguments"), None, called_tools, called_checks)
+            if tool == "collect_service_diagnostics" and isinstance(eid, str) and eid in obs_eids:
+                called_tools.add(tool)
+            elif tool == "collect_service_diagnostics" and not allow_failed_checks and step.get("ok") is not True:
+                called_tools.add(tool)
+            else:
+                _record_called_tool(
+                    tool,
+                    step.get("arguments"),
+                    None,
+                    called_tools,
+                    called_checks,
+                    allow_failed_checks=allow_failed_checks,
+                )
 
     for obs in record.observations:
         evidence_status[obs.evidence_id] = obs.ok
-        _record_called_tool(obs.tool, obs.arguments, obs.data, called_tools, called_checks)
+        _record_called_tool(
+            obs.tool,
+            obs.arguments,
+            obs.data,
+            called_tools,
+            called_checks,
+            allow_failed_checks=allow_failed_checks,
+        )
 
     available_evidence_ids = {eid for eid, is_ok in evidence_status.items() if is_ok}
     return available_evidence_ids, called_tools, called_checks
@@ -72,6 +146,7 @@ def validate_distill_record(
     record: RunRecord,
     expected_status: str | None = None,
     required_tools: list[str] | None = None,
+    allow_retries: bool = False,
 ) -> tuple[bool, str]:
     """Validate a teacher RunRecord for distillation quality and grounding."""
     if record.outcome not in _VALID_OUTCOMES:
@@ -81,10 +156,19 @@ def validate_distill_record(
     if record.diagnosis is None:
         return False, "missing diagnosis"
 
-    if expected_status is not None and record.diagnosis.status != expected_status:
+    if not allow_retries:
+        if record.retries > 0:
+            return False, f"retries not allowed for distillation: retries={record.retries}"
+        if _has_invalid_json_tool_call(record.events):
+            return False, "assistant tool_call contains INVALID_JSON arguments"
+
+    normalized_expected_status = (
+        expected_status.strip() if isinstance(expected_status, str) else expected_status
+    )
+    if normalized_expected_status and record.diagnosis.status != normalized_expected_status:
         return (
             False,
-            f"status mismatch: expected {expected_status!r}, got {record.diagnosis.status!r}",
+            f"status mismatch: expected {normalized_expected_status!r}, got {record.diagnosis.status!r}",
         )
 
     available_evidence_ids, called_tools, called_checks = _collect_evidence_and_tools(record)
@@ -97,6 +181,11 @@ def validate_distill_record(
         )
     except ValueError as exc:
         return False, f"invalid evidence_ids: {exc}"
+
+    if record.diagnosis.status != "unresolved":
+        failed_probes = _find_failed_probes(record)
+        if failed_probes:
+            return False, f"failed observation or sub-check with non-unresolved status: {failed_probes}"
 
     if required_tools:
         missing = [
@@ -206,58 +295,56 @@ def distill_cases(
     model_name: str,
     output_jsonl: Path,
     student_model_name: str = "Qwen3-1.7B",
+    backend: str = "deepseek",
 ) -> dict[str, int]:
-    """Run teacher distillation with ``prompt`` profile, validate, and append SFT JSONL."""
+    """Run teacher distillation with ``prompt`` profile, validate, and stream SFT JSONL."""
     output_path = Path(output_jsonl)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     accepted = 0
     rejected = 0
-    accepted_lines: list[str] = []
-
-    for case in cases:
-        question = str(case.get("question") or case.get("user_prompt") or "")
-        case_id = case.get("case_id")
-        group_id = case.get("group_id")
-        expected_status = case.get("expected_status") or case.get("gold_status")
-        backend = str(case.get("backend") or "deepseek")
-
-        try:
-            required_tools = _extract_required_tools(case)
-            telemetry = _build_case_telemetry(case, expected_status)
-        except (ValueError, json.JSONDecodeError):
-            rejected += 1
-            continue
-
-        record = run_diagnostic(
-            question=question,
-            model=model,
-            model_name=model_name,
-            telemetry=telemetry,
-            profile="prompt",
-            case_id=case_id,
-            backend=backend,
-            group_id=group_id,
-        )
-        ok, _ = validate_distill_record(
-            record,
-            expected_status=expected_status,
-            required_tools=required_tools,
-        )
-        if not ok:
-            rejected += 1
-            continue
-
-        sft_record = export_sft_record(
-            record,
-            student_model_name=student_model_name,
-            group_id=group_id,
-        )
-        accepted_lines.append(json.dumps(sft_record, ensure_ascii=False))
-        accepted += 1
 
     with output_path.open("a", encoding="utf-8") as fh:
-        for line in accepted_lines:
-            fh.write(f"{line}\n")
+        for case in cases:
+            question = str(case.get("question") or case.get("user_prompt") or "")
+            case_id = case.get("case_id")
+            group_id = case.get("group_id")
+            expected_status = case.get("expected_status") or case.get("gold_status")
+            case_backend = str(case.get("backend") or backend)
+
+            try:
+                required_tools = _extract_required_tools(case)
+                telemetry = _build_case_telemetry(case, expected_status)
+            except (ValueError, json.JSONDecodeError):
+                rejected += 1
+                continue
+
+            record = run_diagnostic(
+                question=question,
+                model=model,
+                model_name=model_name,
+                telemetry=telemetry,
+                profile="prompt",
+                case_id=case_id,
+                backend=case_backend,
+                group_id=group_id,
+            )
+            ok, _ = validate_distill_record(
+                record,
+                expected_status=expected_status,
+                required_tools=required_tools,
+            )
+            if not ok:
+                rejected += 1
+                continue
+
+            sft_record = export_sft_record(
+                record,
+                student_model_name=student_model_name,
+                group_id=group_id,
+            )
+            fh.write(f"{json.dumps(sft_record, ensure_ascii=False)}\n")
+            fh.flush()
+            accepted += 1
 
     return {"total": len(cases), "accepted": accepted, "rejected": rejected}

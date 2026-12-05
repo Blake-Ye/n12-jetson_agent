@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "PydanticAI read-only diagnostic agent for the N12 Jetson energy experiment"
 requires-python = ">=3.10"
 dependencies = [
-    "pydantic-ai-slim[openai]>=0.1.0",
+    "pydantic-ai-slim[openai]>=2.0.0",
 ]
 
 [dependency-groups]

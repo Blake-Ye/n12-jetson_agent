@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Literal, Protocol, runtime_checkable
@@ -677,11 +678,11 @@ class JetsonTelemetry:
             raise ToolUnavailable("Service log path is unconfigured")
         n = _clamp_int(lines, 10, 50)
         try:
-            content = self.log_path.read_text(encoding="utf-8", errors="replace")
+            with self.log_path.open("r", encoding="utf-8", errors="replace") as fh:
+                tail = [line.rstrip("\r\n") for line in deque(fh, maxlen=n)]
         except OSError as exc:
             raise ToolUnavailable(f"Cannot read service log {self.log_path}: {exc}") from exc
 
-        tail = content.splitlines()[-n:]
         error_count, warn_count = _count_log_severity(tail)
         return {
             "log_path": str(self.log_path),

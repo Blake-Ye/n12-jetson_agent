@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -42,12 +43,30 @@ class JetsonDeps:
 
     telemetry: Telemetry
     observations: list[ToolObservation] = field(default_factory=list)
-    _counter: int = field(default=0, init=False, repr=False)
+    _counter: int = field(default=0, init=False, repr=False, compare=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
 
     def next_evidence_id(self) -> str:
         """Return the next sequential evidence ID (E001, E002, ...)."""
-        self._counter += 1
-        return f"E{self._counter:03d}"
+        with self._lock:
+            self._counter += 1
+            return f"E{self._counter:03d}"
+
+    def add_observation(self, observation: ToolObservation) -> None:
+        """Append a ToolObservation under lock."""
+        with self._lock:
+            self.observations.append(observation)
+
+    def sorted_observations(self) -> list[ToolObservation]:
+        """Return recorded observations sorted by numeric evidence ID order."""
+        def _sort_key(obs: ToolObservation) -> tuple[int, str]:
+            eid = obs.evidence_id
+            if eid.startswith("E") and eid[1:].isdigit():
+                return (int(eid[1:]), eid)
+            return (10**9, eid)
+
+        with self._lock:
+            return sorted(self.observations, key=_sort_key)
 
 
 def _record_tool_call(
@@ -92,7 +111,7 @@ def _record_tool_call(
             error=error_msg,
         )
 
-    deps.observations.append(observation)
+    deps.add_observation(observation)
     return observation.model_dump(exclude_none=True)
 
 
@@ -213,12 +232,13 @@ def create_agent(
         ctx: RunContext[JetsonDeps],
         output: DiagnosisOutput,
     ) -> DiagnosisOutput:
-        available_ids = {obs.evidence_id for obs in ctx.deps.observations if obs.ok}
+        observations = ctx.deps.sorted_observations()
+        available_ids = {obs.evidence_id for obs in observations if obs.ok}
         try:
             validate_diagnosis_evidence(
                 diagnosis=output,
                 available_evidence_ids=available_ids,
-                tool_calls=len(ctx.deps.observations),
+                tool_calls=len(observations),
             )
         except ValueError as exc:
             raise ModelRetry(str(exc)) from exc
@@ -375,6 +395,7 @@ def run_diagnostic(
         result = agent.run_sync(question, deps=deps)
     except Exception as exc:
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+        observations = deps.sorted_observations()
         path = [
             {
                 "evidence_id": obs.evidence_id,
@@ -382,7 +403,7 @@ def run_diagnostic(
                 "arguments": obs.arguments,
                 "ok": obs.ok,
             }
-            for obs in deps.observations
+            for obs in observations
         ]
         return RunRecord(
             run_id=run_id,
@@ -397,13 +418,13 @@ def run_diagnostic(
             elapsed_ms=elapsed_ms,
             prompt_tokens=None,
             completion_tokens=None,
-            tool_calls=len(deps.observations),
+            tool_calls=len(observations),
             retries=0,
             outcome="failed",
             path=path,
             diagnosis=None,
             failure={"type": type(exc).__name__, "message": str(exc)},
-            observations=list(deps.observations),
+            observations=observations,
             events=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": question},
@@ -414,7 +435,8 @@ def run_diagnostic(
     usage = result.usage
     messages = result.all_messages()
     diagnosis = result.output
-    tool_calls_count = len(deps.observations)
+    observations = deps.sorted_observations()
+    tool_calls_count = len(observations)
 
     outcome: Outcome
     if tool_calls_count == 0 and diagnosis.status == "info":
@@ -431,7 +453,7 @@ def run_diagnostic(
             "arguments": obs.arguments,
             "ok": obs.ok,
         }
-        for obs in deps.observations
+        for obs in observations
     ]
 
     return RunRecord(
@@ -453,6 +475,6 @@ def run_diagnostic(
         path=path,
         diagnosis=diagnosis,
         failure=None,
-        observations=list(deps.observations),
+        observations=observations,
         events=_normalize_events(system_prompt, messages),
     )

@@ -263,7 +263,7 @@ def _format_pretty(record: RunRecord, include_trace: bool) -> str:
 
 def _emit_run_output(record: RunRecord, pretty: bool, trace: bool) -> None:
     if pretty:
-        print(_format_pretty(record, include_trace=trace or bool(record.observations)))
+        print(_format_pretty(record, include_trace=trace))
         return
     print(json.dumps(record.model_dump(mode="json"), ensure_ascii=False, indent=2))
     if trace and record.observations:
@@ -311,32 +311,37 @@ def _load_cases(path: Path) -> list[dict[str, Any]]:
 def _run_chat(args: argparse.Namespace, model: Any, model_name: str, telemetry: Telemetry) -> int:
     turn = 0
     interactive = sys.stdin.isatty()
-    while True:
-        if interactive:
-            sys.stdout.write("n12> ")
-            sys.stdout.flush()
-        raw = sys.stdin.readline()
-        if not raw:
-            break
-        question = raw.strip()
-        if not question:
-            continue
-        if question.lower() in {"exit", "quit", ":q"}:
-            break
+    try:
+        while True:
+            if interactive:
+                sys.stdout.write("n12> ")
+                sys.stdout.flush()
+            raw = sys.stdin.readline()
+            if not raw:
+                break
+            question = raw.strip()
+            if not question:
+                continue
+            if question.lower() in {"exit", "quit", ":q"}:
+                break
 
-        turn += 1
-        case_id = f"{args.case_id}-{turn}" if args.case_id else None
-        record = run_diagnostic(
-            question=question,
-            model=model,
-            model_name=model_name,
-            telemetry=telemetry,
-            profile=args.profile,
-            case_id=case_id,
-            backend=args.backend,
-        )
-        _append_log(args.log, record)
-        print(_format_pretty(record, include_trace=args.trace))
+            turn += 1
+            case_id = f"{args.case_id}-{turn}" if args.case_id else None
+            record = run_diagnostic(
+                question=question,
+                model=model,
+                model_name=model_name,
+                telemetry=telemetry,
+                profile=args.profile,
+                case_id=case_id,
+                backend=args.backend,
+            )
+            _append_log(args.log, record)
+            print(_format_pretty(record, include_trace=args.trace))
+    except KeyboardInterrupt:
+        if interactive:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
     return 0
 
 
@@ -381,6 +386,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             model_name=resolved_model,
             output_jsonl=args.distill_output,
             student_model_name=args.student_model,
+            backend=args.backend,
         )
         if args.pretty:
             print(

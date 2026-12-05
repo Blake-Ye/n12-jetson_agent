@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import time
+from concurrent.futures import ThreadPoolExecutor
 
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from n12_agent.agent import JetsonDeps, _normalize_events, create_agent, run_diagnostic
 from n12_agent.prompts import build_system_prompt
+from n12_agent.schemas import ToolObservation
 from n12_agent.telemetry import ReplayTelemetry
 
 
@@ -459,5 +462,79 @@ def test_agent_recovers_and_normalizes_events_after_malformed_json_tool_call():
     assert len(events[1]["tool_calls"]) == 2
     assert isinstance(events[1]["tool_calls"][0]["function"]["arguments"], str)
     assert isinstance(events[1]["tool_calls"][1]["function"]["arguments"], str)
+
+
+def test_jetson_deps_thread_safe_evidence_ids_and_sorted_observations():
+    deps = JetsonDeps(telemetry=ReplayTelemetry("healthy"))
+
+    def worker(idx: int) -> str:
+        eid = deps.next_evidence_id()
+        # Reverse latency so earlier evidence IDs append later
+        time.sleep(0.002 * (20 - idx))
+        deps.add_observation(
+            ToolObservation(
+                evidence_id=eid,
+                tool="get_service_health",
+                arguments={},
+                ok=True,
+                data={"state": "responding"},
+            )
+        )
+        return eid
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        eids = list(pool.map(worker, range(20)))
+
+    expected = [f"E{i:03d}" for i in range(1, 21)]
+    assert sorted(eids) == expected
+    assert [obs.evidence_id for obs in deps.sorted_observations()] == expected
+
+
+def test_run_diagnostic_preserves_evidence_id_order_for_parallel_tools():
+    class _StaggeredTelemetry(ReplayTelemetry):
+        def get_service_health(self):
+            time.sleep(0.05)
+            return super().get_service_health()
+
+        def get_jetson_status(self):
+            time.sleep(0.005)
+            return super().get_jetson_status()
+
+    calls = {"n": 0}
+
+    def fake_llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart("get_service_health", {}),
+                    ToolCallPart("get_jetson_status", {}),
+                ]
+            )
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    "final_result",
+                    {
+                        "status": "healthy",
+                        "action_code": "none",
+                        "evidence_ids": ["E001", "E002"],
+                        "summary": "Service and Jetson status are healthy.",
+                    },
+                )
+            ]
+        )
+
+    record = run_diagnostic(
+        question="并行检查服务和板卡状态",
+        model=FunctionModel(fake_llm),
+        model_name="fake",
+        telemetry=_StaggeredTelemetry("healthy"),
+        profile="base",
+        backend="test",
+    )
+    assert record.outcome == "answered"
+    assert [obs.evidence_id for obs in record.observations] == ["E001", "E002"]
+    assert [step["evidence_id"] for step in record.path] == ["E001", "E002"]
 
 

@@ -380,3 +380,165 @@ def test_distill_cases_handles_csv_style_fields_and_direct_info_reply(tmp_path: 
     assert row["case_id"] == "csv-1"
     assert row["group_id"] == "grp-csv"
     assert row["parsed_tools"] == []
+
+
+def test_validate_distill_record_rejects_retries_and_invalid_json_by_default():
+    retried = _sample_record().model_copy(update={"retries": 1})
+    ok, reason = validate_distill_record(retried)
+    assert not ok
+    assert "retries" in reason
+
+    ok_allowed, reason_allowed = validate_distill_record(retried, allow_retries=True)
+    assert ok_allowed, reason_allowed
+
+    invalid_json_record = _sample_record().model_copy(
+        update={
+            "events": [
+                {"role": "system", "content": build_system_prompt("prompt", "deepseek-v4.1-flash")},
+                {"role": "user", "content": "进程内存还涨不涨？"},
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "get_process_memory_history",
+                                "arguments": "INVALID_JSON",
+                            },
+                        }
+                    ],
+                },
+                {"role": "assistant", "content": '{"status":"memory_growth"}'},
+            ]
+        }
+    )
+    ok_bad_json, reason_bad_json = validate_distill_record(invalid_json_record)
+    assert not ok_bad_json
+    assert "INVALID_JSON" in reason_bad_json
+
+
+def test_validate_distill_record_rejects_failed_subcheck_when_not_unresolved():
+    partial_composite = RunRecord(
+        run_id="r-partial",
+        case_id="c-partial",
+        profile="prompt",
+        backend="deepseek",
+        model="deepseek-v4.1-flash",
+        telemetry_source="synthetic_replay",
+        system_prompt_sha256="abc",
+        question="检查健康和内存",
+        elapsed_ms=350.0,
+        tool_calls=1,
+        outcome="answered",
+        path=[
+            {
+                "evidence_id": "E001",
+                "tool": "collect_service_diagnostics",
+                "arguments": {"checks": ["service_health", "process_memory"]},
+                "ok": True,
+            }
+        ],
+        observations=[
+            ToolObservation(
+                evidence_id="E001",
+                tool="collect_service_diagnostics",
+                arguments={"checks": ["service_health", "process_memory"]},
+                ok=True,
+                data={
+                    "checks": {
+                        "service_health": {"ok": False, "error": "unconfigured"},
+                        "process_memory": {"ok": True, "data": {"delta_kib": 28000}},
+                    }
+                },
+            )
+        ],
+        diagnosis=DiagnosisOutput(
+            status="memory_growth",
+            action_code="inspect_memory",
+            evidence_ids=["E001"],
+            summary="RSS rising.",
+        ),
+        events=[],
+    )
+
+    ok, reason = validate_distill_record(
+        partial_composite,
+        expected_status="memory_growth",
+        required_tools=["get_service_health", "get_process_memory_history"],
+    )
+    assert not ok
+    assert "service_health" in reason
+
+    unresolved_partial = partial_composite.model_copy(
+        update={
+            "outcome": "unresolved",
+            "diagnosis": DiagnosisOutput(
+                status="unresolved",
+                action_code="collect_more_data",
+                evidence_ids=["E001"],
+                summary="Service health probe unavailable.",
+            ),
+        }
+    )
+    ok_unresolved, reason_unresolved = validate_distill_record(
+        unresolved_partial,
+        expected_status="unresolved",
+        required_tools=["get_service_health", "get_process_memory_history"],
+    )
+    assert ok_unresolved, reason_unresolved
+
+
+def test_validate_distill_record_treats_empty_expected_status_as_none():
+    ok, reason = validate_distill_record(_sample_record("memory_growth"), expected_status="")
+    assert ok, reason
+
+
+def test_distill_cases_streams_and_flushes_jsonl_per_case(tmp_path: Path):
+    out_jsonl = tmp_path / "streamed.jsonl"
+    flushed_lines_seen_during_case_2: list[int] = []
+
+    def streaming_teacher(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        user_text = ""
+        for msg in messages:
+            for part in msg.parts:
+                if getattr(part, "part_kind", None) == "user-prompt":
+                    user_text = str(part.content)
+
+        if "case-2" in user_text:
+            if out_jsonl.exists():
+                flushed_lines_seen_during_case_2.append(
+                    len(out_jsonl.read_text(encoding="utf-8").splitlines())
+                )
+            else:
+                flushed_lines_seen_during_case_2.append(0)
+
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    "final_result",
+                    {
+                        "status": "info",
+                        "action_code": "none",
+                        "evidence_ids": [],
+                        "summary": f"Handled {user_text}",
+                    },
+                )
+            ]
+        )
+
+    summary = distill_cases(
+        cases=[
+            {"case_id": "s-1", "question": "case-1", "expected_status": "info"},
+            {"case_id": "s-2", "question": "case-2", "expected_status": "info"},
+        ],
+        model=FunctionModel(streaming_teacher),
+        model_name="local-teacher",
+        output_jsonl=out_jsonl,
+        student_model_name="Qwen3-1.7B",
+        backend="local",
+    )
+    assert summary == {"total": 2, "accepted": 2, "rejected": 0}
+    assert flushed_lines_seen_during_case_2 == [1]
+    assert len(out_jsonl.read_text(encoding="utf-8").splitlines()) == 2
