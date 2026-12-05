@@ -1,68 +1,113 @@
 # N12 Jetson Agent
 
-在 Jetson Orin Nano 8GB 上运行的本机诊断 Agent。初始模型为 Qwen2.5-1.5B-Instruct。Agent 用同一套 ReAct 循环比较 Base、Prompt 和 LoRA，工具提供应用健康状态、进程内存趋势和 Jetson 系统状态。
+运行在 **NVIDIA Jetson Orin Nano Super 8GB**（7.2 GiB 统一内存、CUDA `llama-server`）上的**严格只读 PydanticAI 诊断 Agent**，用于 N12 能效与训练回本实验：在相同小模型底座上对比 **Base**、**Prompt** 与 **LoRA** 三种配置。
 
-## 本地运行
+## PydanticAI 4 层架构
 
-从仓库根目录运行。需要 Python 3.10 或更新版本，Agent 只用标准库。有 `uv` 时也可以把 `python3` 换成 `uv run python`。
+`n12_agent/` 采用清晰的 4 层架构，消除手写 JSON 解析并保证教师模型（`deepseek`）与本地学生模型（`local`）协议一致：
+
+1. **第 1 层 — Schema 与证据校验（`n12_agent/schemas.py`）**
+   定义 `DiagnosisStatus`、`ActionCode`、`CheckName`、`ToolObservation`、`DiagnosisOutput`、`RunRecord` 以及 `validate_diagnosis_evidence`，强约束最终结论只能引用本次运行中成功（`ok=true`）工具返回的 `evidence_ids`（仅 `tool_calls=0` 的直接 `info` 回复或 `unresolved` 状态允许为空）。
+2. **第 2 层 — 只读遥测与回放（`n12_agent/telemetry.py`）**
+   定义 `Telemetry` 协议、`JetsonTelemetry`（只读 Linux `/proc`、`/sys`、`ps`、本机 HTTP 健康探测与服务日志尾部读取，零 `sudo`、零写操作/进程变更）、`ReplayTelemetry`（覆盖全部 6 类场景：`healthy`、`memory_growth`、`service_unresponsive`、`high_load`、`thermal_warning`、`info`，并支持 `snapshot` 字典注入实现**同题异快照回放**）以及 `run_composite_checks`。
+3. **第 3 层 — 受控提示词与模型后端（`n12_agent/prompts.py`、`n12_agent/backends.py`）**
+   `build_system_prompt` 保证 `base` 与 `lora` 的系统提示词逐字节完全一致（隔离 LoRA 权重与提示词长度差异），`prompt` 则追加诊断规则与少样本示例。`build_model` 统一封装 `local`（Orin CUDA `llama-server`）、`deepseek`（DeepSeek API / `DeepSeek-V4.1-Flash`）与 `test`（离线 `TestModel`）。
+4. **第 4 层 — Agent 编排、蒸馏与 CLI（`n12_agent/agent.py`、`n12_agent/distill.py`、`n12_agent/__main__.py`）**
+   `create_agent` 注册全部 8 个强类型只读工具（含 `Field` 参数范围校验与 `ModelRetry` 输出证据校验）；`run_diagnostic` 记录完整 `RunRecord`（`elapsed_ms`、token 计数、`tool_calls`、`retries`、`observations` 及标准 OpenAI 对话格式 `events`）；`distill.py` 执行教师轨迹质检与短提示词 SFT 导出；`__main__.py` 提供单次诊断、`--chat` 交互与 `--distill-input` 批量蒸馏 CLI。
+
+## 8 个纯本机 Jetson 只读工具
+
+| 工具名称 | 参数与约束 | 采集内容 |
+| --- | --- | --- |
+| `get_service_health` | — | 探测本机 HTTP 健康端点（`127.0.0.1:<health_port><health_path>`），返回 `state`、`http_status`、`latency_ms` 或失败 `reason`。 |
+| `get_process_memory_history` | `samples: int = 5`（`3..10`） | 连续采样目标 PID 的 `VmRSS`，返回 `offsets_s`、`rss_kib` 与首尾变化 `delta_kib`（采样期间校验进程身份）。 |
+| `get_process_cpu_history` | `samples: int = 5`（`3..10`） | 连续采样目标 PID 的 CPU 利用率（`cpu_percent`）与线程数（`threads`）。 |
+| `get_gpu_and_power` | — | 读取 Jetson GPU 负载、GPU 频率（MHz）、INA3221 功耗轨（`power_mw`、`total_power_mw`）及 `nvpmodel` 功率模式。 |
+| `get_jetson_status` | — | 读取 `load_1m`、`mem_available_kib`、根分区 `disk_used_percent`、CPU/GPU/SoC 温度（`temperatures_c`）、`fan_rpm` 与 `nvme_temp_c`。 |
+| `get_top_processes` | `by: "cpu" \| "rss" = "cpu"`, `limit: int = 5`（`1..10`） | 按 CPU 或 RSS 排序列出本机前 N 个进程。 |
+| `get_service_logs_tail` | `lines: int = 20`（`10..50`） | 读取配置的服务日志文件末尾 N 行并统计 `error_count` 与 `warn_count`。 |
+| `collect_service_diagnostics` | `checks: list[CheckName]`（非空） | 复合诊断工具：在单次模型轮次内按序去重执行多项原子检查（`service_health`、`process_memory`、`process_cpu`、`gpu_and_power`、`jetson_status`、`top_processes`、`service_logs`）。 |
+
+### Future Hardware Extensions（未来硬件扩展）
+
+**ESP32 节点遥测/传感器**与 **USB/CSI 摄像头检测**暂未纳入当前纯本机 Jetson 阶段，保留为 **Future Hardware Extensions**，后续外设就绪后可直接接入相同的 `Telemetry` 协议与 `ToolObservation` 结构。
+
+## 模型后端对比（`local` vs `deepseek` vs `test`）
+
+| 后端 | 目标运行时 | 默认模型 | 配置方式 |
+| --- | --- | --- | --- |
+| `local` | Jetson Orin CUDA `llama-server`（`http://127.0.0.1:<port>/v1`） | `Qwen3-4B-Instruct-2507` | `--model`、`--model-port`（默认 `8080`）、`--base-url` |
+| `deepseek` | DeepSeek OpenAI 兼容 API（`https://api.deepseek.com/v1`） | `deepseek-chat`（指定 `--model deepseek-v4.1-flash` 使用 `DeepSeek-V4.1-Flash`） | 环境变量 `DEEPSEEK_API_KEY`（或 `--api-key`）、可选 `DEEPSEEK_BASE_URL` / `--base-url` |
+| `test` | 离线 PydanticAI `TestModel` | `test-model` | 零开销本地联调与单元测试 |
+
+## 本地运行与测试
+
+从仓库根目录（`Jetson/`）运行，需要 Python `>=3.10` 与 `pydantic-ai-slim[openai]`（开发测试需 `pytest`）：
 
 ```bash
-python3 -m n12_agent --scenario memory_growth --trace
+# 运行完整离线测试套件
+.venv/bin/pytest -v
+
+# 离线单次诊断（输出 RunRecord JSON，--trace 输出工具调用轨迹到 stderr）
+.venv/bin/python -m n12_agent "检查服务健康和内存趋势" \
+  --backend test --telemetry replay --scenario memory_growth \
+  --profile base --trace
+
+# 可读输出（--pretty）并追加 JSONL 日志
 mkdir -p outputs
-python3 -m n12_agent --scenario service_unresponsive \
-  --case-id demo-001 --log outputs/requests.jsonl
+.venv/bin/python -m n12_agent "服务响应超时了吗？" \
+  --backend test --telemetry replay --scenario service_unresponsive \
+  --case-id demo-001 --pretty --trace --log outputs/requests.jsonl
 ```
 
-三个回放场景是 `healthy`、`memory_growth` 和 `service_unresponsive`。默认的 `demo` 后端按代码规则处理合成遥测，用于看工具调用和最终 JSON。真实 Qwen 可以先使用同样的合成遥测联调。
+## 接入 Jetson 本地 `llama-server` 与实机遥测
 
-## 接入本地 Qwen
-
-安装与你的 JetPack 和 CUDA 匹配的 llama.cpp 后，可以先启动一个监听本机的模型服务。下面是以 Qwen 官方 Q4_K_M GGUF 做 pilot 的启动示例。首次使用 `-hf` 会下载模型，实测时请固定模型文件和 llama.cpp 版本。
+在 Jetson Orin 上启动与 JetPack/CUDA 匹配的 `llama-server`（正式能效测量时请固定模型文件与 `llama.cpp` 版本，且同一时刻仅运行一个常驻模型服务）：
 
 ```bash
-llama-server -hf Qwen/Qwen2.5-1.5B-Instruct-GGUF:Q4_K_M \
-  --alias Qwen2.5-1.5B-Instruct --host 127.0.0.1 --port 8080 -c 2048 -np 1
+llama-server -hf <Qwen3-GGUF-repo>:Q4_K_M \
+  --alias Qwen3-4B-Instruct-2507 --host 127.0.0.1 --port 8080 -c 4096 -np 1
 ```
 
-另开终端，先让真实 Qwen 读取固定的回放数据。
+通过 `base`、`prompt`、`lora` 对比回放或读取 Jetson 实机只读遥测：
 
 ```bash
-python3 -m n12_agent --backend local --profile base --scenario memory_growth --trace
-python3 -m n12_agent --backend local --profile prompt --scenario memory_growth --trace
-```
+# 合成回放对比三种 profile
+.venv/bin/python -m n12_agent "检查服务健康与内存增长" --backend local --profile base --scenario memory_growth --trace
+.venv/bin/python -m n12_agent "检查服务健康与内存增长" --backend local --profile prompt --scenario memory_growth --trace
+.venv/bin/python -m n12_agent "检查服务健康与内存增长" --backend local --profile lora --model Qwen3-1.7B-LoRA --model-port 8081 --scenario memory_growth --trace
 
-`base` 使用短提示词。`prompt` 加诊断规则和一个合成示例。正式实验前将示例换成训练组案例。`lora` 使用和 Base 相同的提示词，模型服务负责加载与该模型和 runtime 兼容的适配器。启动适配器服务后，用它的端口和别名显式选择 LoRA。
-
-```bash
-python3 -m n12_agent --backend local --profile lora --model n12-qwen-lora \
-  --model-port 8081 --scenario memory_growth --trace
-```
-
-如果使用 llama.cpp，兼容的 GGUF 适配器可以用 `--lora <adapter.gguf>` 加载。用服务启动日志核对适配器确实已启用。客户端记录模型别名和服务返回的模型名。正式计量一次只运行被测模型服务，避免另一个模型常驻影响整机基线。[Qwen 官方 GGUF](https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF) · [llama.cpp 服务文档](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
-
-## 读取 Jetson 本机遥测
-
-已通过 `ssh orin` 确认目标为 Jetson Orin Nano Super，系统运行 Jetson Linux R39.2.2、Python 3.12.3，查询时的功率模式为 25 W。板上已用模拟模型服务跑通 ReAct 循环，采集了实际健康端点、温度和 RSS。真实 Qwen 服务需要按板上安装的软件栈配置。
-
-在 Jetson 上运行 Agent 和模型服务。把 `$N12_APP_PID` 换成待诊断应用的 PID，并填入应用自己的本地健康端口和路径。
-
-```bash
-mkdir -p outputs
-python3 -m n12_agent --backend local --telemetry jetson --profile base \
+# 读取 Jetson 实机只读遥测
+.venv/bin/python -m n12_agent "检查当前服务健康和温度状态" \
+  --backend local --telemetry jetson --profile base \
   --pid "$N12_APP_PID" --health-port 8000 --health-path /health \
+  --log-path /var/log/n12-service.log \
   --case-id pilot-001 --log outputs/requests.jsonl --trace
+
+# 交互式诊断 REPL
+.venv/bin/python -m n12_agent --chat --backend local --telemetry jetson --pid "$N12_APP_PID" --health-port 8000
 ```
 
-| 工具 | 采集内容 |
-| --- | --- |
-| `get_service_health` | 对配置的本机 HTTP 端点探测一次，记录 HTTP 状态、超时或连接失败。HTTP 错误与无响应分别表示。 |
-| `get_process_memory_history` | 读取指定进程的 `VmRSS`，约 2 秒内采 5 次，保留时间偏移、KiB 和首尾差值。采集期间检查进程标识。 |
-| `get_jetson_status` | 读取系统负载、可用内存和可用的 CPU/GPU/SoC 温度。 |
+## TinyAgent 启发式 DeepSeek 蒸馏 -> 短提示词 `Qwen3-1.7B` LoRA 流程
 
-工具数据缺失时返回结构化错误。当前 RSS 窗口用于联调，正式实验先根据目标应用的实际增长时间选定采样长度。端点、进程、路径都由启动时的参数确定，模型只能请求已注册工具。
+为让本地小模型在保持 `base` 短提示词低能耗的同时获得接近 `prompt` 的工具路由与诊断准确率，采用以下蒸馏管线：
 
-## 从日志读出一轮 ReAct
+1. **教师轨迹生成（`DeepSeek-V4.1-Flash` + `prompt`）**：通过 `--backend deepseek` 批量执行约 1,500–2,500 条回放/快照案例（`--distill-input` 支持 JSON 或 JSONL），固定长 `prompt` 前缀以最大化 Context Cache 命中率。
+2. **规则门禁校验（`n12_agent/distill.py`）**：`validate_distill_record` 过滤掉 `outcome="failed"`、`failure` 非空、`expected_status` 不匹配、缺少 `required_tools`（支持与 `collect_service_diagnostics` 子检查等价匹配）或引用无效 `evidence_ids` 的轨迹。
+3. **短提示词 SFT 压缩导出（`export_sft_record`）**：深拷贝轨迹 `events`，将 `events[0]` 从长 `prompt` 替换为短 `base` 系统提示词，完整保留 `user`、`assistant`（`tool_calls`）、`tool`（`observations`）和最终 `DiagnosisOutput`，并保留 `group_id` 防止数据泄漏。
+4. **学生 LoRA 训练与回本评估**：在工作站使用 Unsloth LoRA（`r=16`，2–3 epochs）微调 `Qwen3-1.7B`，导出 `Q4_K_M` GGUF 部署至 Orin CUDA `llama-server`，并在冻结测试集上与 `Qwen3-1.7B`（Base/Prompt）及 `Qwen3-4B-Instruct-2507` 对比推理能耗。
 
-模型每轮输出工具请求或结束 JSON。工具请求通过校验后执行，带 `evidence_id` 的结果送回模型。客户端校验最终状态、建议代码和证据编号。日志记录模型原始输出、工具返回、可用的 token 数、请求的起止时间和失败原因。`answered` 表示结果格式和证据引用通过校验，诊断正确性由后续离线评分判断。`unresolved` 表示模型明确说证据不足，`failed` 表示模型接口失败或输出无效。
+```bash
+export DEEPSEEK_API_KEY="sk-..."
+.venv/bin/python -m n12_agent \
+  --backend deepseek --model deepseek-v4.1-flash \
+  --distill-input data/distill_cases.jsonl \
+  --distill-output outputs/qwen3_1.7b_sft.jsonl \
+  --student-model Qwen3-1.7B
+```
 
-能耗计量可使用外部仪表产生的批次日志，通过请求起止时间和 `case_id` 与 Agent 请求记录对齐。实验设置、硬件接入顺序和回本计算见 [实验方案](docs/N12_Jetson_实验方案.docx)。
+## 日志字段与退出码
+
+- 单次运行默认输出 `RunRecord` JSON（或 `--pretty` 可读摘要），`--log <path>` 将每次运行追加写入 JSONL；`answered` / `replied` / `unresolved` 返回退出码 `0`，`failed` 或 CLI 参数/运行错误返回退出码 `1`。
+- `RunRecord` 记录 `run_id`、`case_id`、`group_id`、`profile`、`backend`、`model`、`telemetry_source`、`system_prompt_sha256`、`elapsed_ms`、`prompt_tokens`、`completion_tokens`、`tool_calls`、`retries`、`outcome`、`path`、`diagnosis`、`failure`、`observations` 与 `events`。
+- 外部功耗计能耗日志可通过 `case_id`、`run_id` 与 `elapsed_ms` 对齐到请求记录；实验设计、硬件接线与回本计算见 [实验方案](docs/N12_Jetson_实验方案.docx) 与 [复合工具数据集设计](docs/N12_复合工具数据集设计.md)。
