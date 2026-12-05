@@ -2,6 +2,10 @@ __pycache__/
 *.py[cod]
 .venv/
 .DS_Store
+.pytest_cache/
+.superpowers/
+
+docs/
 
 models/*
 !models/README.md
