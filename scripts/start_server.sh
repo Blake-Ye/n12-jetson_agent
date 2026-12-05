@@ -6,7 +6,7 @@ LLAMA_SERVER="${LLAMA_SERVER:-$ROOT_DIR/runtime/llama-cuda-b12782/llama-b12782/l
 MODEL_PATH="${MODEL_PATH:-$ROOT_DIR/models/qwen3-1.7b/Qwen3-1.7B-Q4_K_M.gguf}"
 ALIAS="${ALIAS:-Qwen3-1.7B}"
 PORT="${PORT:-8080}"
-CTX="${CTX:-2048}"
+CTX="${CTX:-4096}"
 
 export LD_LIBRARY_PATH="$(dirname "$LLAMA_SERVER"):/usr/local/cuda/lib64:${LD_LIBRARY_PATH:-}"
 exec "$LLAMA_SERVER" \
