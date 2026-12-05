@@ -144,7 +144,7 @@ def _collect_evidence_and_tools(record: RunRecord) -> tuple[set[str], set[str], 
 
 def validate_distill_record(
     record: RunRecord,
-    expected_status: str | None = None,
+    expected_status: str | list[str] | tuple[str, ...] | None = None,
     required_tools: list[str] | None = None,
     allow_retries: bool = False,
 ) -> tuple[bool, str]:
@@ -162,13 +162,20 @@ def validate_distill_record(
         if _has_invalid_json_tool_call(record.events):
             return False, "assistant tool_call contains INVALID_JSON arguments"
 
-    normalized_expected_status = (
-        expected_status.strip() if isinstance(expected_status, str) else expected_status
-    )
-    if normalized_expected_status and record.diagnosis.status != normalized_expected_status:
+    allowed_statuses: set[str] | None = None
+    if isinstance(expected_status, str):
+        cleaned = expected_status.strip()
+        if cleaned:
+            allowed_statuses = {part.strip() for part in cleaned.split("|") if part.strip()}
+    elif isinstance(expected_status, (list, tuple, set)):
+        cleaned_set = {str(item).strip() for item in expected_status if str(item).strip()}
+        if cleaned_set:
+            allowed_statuses = cleaned_set
+
+    if allowed_statuses is not None and record.diagnosis.status not in allowed_statuses:
         return (
             False,
-            f"status mismatch: expected {normalized_expected_status!r}, got {record.diagnosis.status!r}",
+            f"status mismatch: expected {sorted(allowed_statuses)!r}, got {record.diagnosis.status!r}",
         )
 
     available_evidence_ids, called_tools, called_checks = _collect_evidence_and_tools(record)

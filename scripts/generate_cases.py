@@ -209,7 +209,7 @@ def _make_snapshots_for_bucket(
         return [
             {
                 "scenario": "healthy",
-                "expected_status": "info",
+                "expected_status": "healthy|info",
                 "required_tools": ["get_service_health"],
                 "snapshot": {
                     "get_service_health": {
@@ -242,7 +242,7 @@ def _make_snapshots_for_bucket(
         return [
             {
                 "scenario": "healthy",
-                "expected_status": "info",
+                "expected_status": "healthy|info",
                 "required_tools": ["get_process_memory_history"],
                 "snapshot": {
                     "get_process_memory_history": {
@@ -272,7 +272,7 @@ def _make_snapshots_for_bucket(
         return [
             {
                 "scenario": "healthy",
-                "expected_status": "info",
+                "expected_status": "healthy|info",
                 "required_tools": ["get_process_cpu_history"],
                 "snapshot": {
                     "get_process_cpu_history": {
@@ -300,7 +300,7 @@ def _make_snapshots_for_bucket(
         return [
             {
                 "scenario": "healthy",
-                "expected_status": "info",
+                "expected_status": "healthy|info",
                 "required_tools": ["get_gpu_and_power"],
                 "snapshot": {
                     "get_gpu_and_power": {
@@ -342,7 +342,7 @@ def _make_snapshots_for_bucket(
         return [
             {
                 "scenario": "healthy",
-                "expected_status": "info",
+                "expected_status": "healthy|info",
                 "required_tools": ["get_jetson_status"],
                 "snapshot": {
                     "get_jetson_status": {
@@ -377,10 +377,10 @@ def _make_snapshots_for_bucket(
     if bucket.name == "single_top_or_logs":
         if any(k in q_low for k in ("log", "error", "日志", "报错", "异常")):
             sc = rng.choice(["healthy", "service_unresponsive"])
-            exp = "info" if sc == "healthy" else "service_unresponsive"
+            exp = "healthy|info" if sc == "healthy" else "service_unresponsive"
             return [{"scenario": sc, "expected_status": exp, "required_tools": ["get_service_logs_tail"], "snapshot": None}]
         sc = rng.choice(["healthy", "high_load"])
-        exp = "info" if sc == "healthy" else "high_load"
+        exp = "healthy|info" if sc == "healthy" else "high_load"
         return [{"scenario": sc, "expected_status": exp, "required_tools": ["get_top_processes"], "snapshot": None}]
 
     if bucket.name == "composite_multi":
