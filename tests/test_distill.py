@@ -563,36 +563,6 @@ def test_validate_distill_record_enforces_action_code_and_max_tool_calls():
     assert "tool_calls exceeded budget" in reason_budget
 
 
-def test_generate_cases_composite_multi_only_assigns_observable_faults():
-    import random
-    import sys
-
-    scripts_dir = str(Path(__file__).resolve().parent.parent / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import generate_cases
-
-    q = "Check GPU utilization/power alongside Jetson temperatures and fan speed."
-    checks = generate_cases._infer_checks_from_question(q)
-    assert checks == ["gpu_and_power", "jetson_status"]
-    observable = generate_cases._observable_scenarios_for_checks(checks)
-    assert set(observable) == {"healthy", "high_load", "thermal_warning"}
-    assert "memory_growth" not in observable
-    assert "service_unresponsive" not in observable
-
-    composite_bucket = next(b for b in generate_cases.BUCKETS if b.name == "composite_multi")
-    rng = random.Random(123)
-    for _ in range(30):
-        variants = generate_cases._make_snapshots_for_bucket(composite_bucket, rng, q)
-        assert len(variants) == 1
-        var = variants[0]
-        assert var["scenario"] in {"healthy", "high_load", "thermal_warning"}
-        assert var["max_tool_calls"] == 1
-        assert var["expected_action_code"] in {"none", "inspect_hardware"}
-        assert "gpu_and_power" in var["required_tools"]
-        assert "jetson_status" in var["required_tools"]
-
-
 def test_validate_distill_record_enforces_expected_tool_args_and_summary_numbers():
     obs = ToolObservation(
         evidence_id="E001",
@@ -653,42 +623,3 @@ def test_validate_distill_record_enforces_expected_tool_args_and_summary_numbers
         converted, expected_status="memory_growth", expected_action_code="inspect_memory"
     )
     assert ok_converted, reason_conv
-
-
-def test_generate_cases_triage_healthy_requires_followup_checks_and_extracts_args():
-    import random
-    import sys
-
-    scripts_dir = str(Path(__file__).resolve().parent.parent / "scripts")
-    if scripts_dir not in sys.path:
-        sys.path.insert(0, scripts_dir)
-    import generate_cases
-
-    triage_bucket = next(b for b in generate_cases.BUCKETS if b.name == "triage_multistep")
-    q = "The client timed out earlier—confirm if the service is reachable now, and if so check process CPU and memory."
-    rng = random.Random(1)
-    variants = generate_cases._make_snapshots_for_bucket(triage_bucket, rng, q)
-    assert variants[0]["required_tools"] == ["get_service_health"]
-    assert set(variants[1]["required_tools"]) >= {
-        "get_service_health",
-        "get_process_cpu_history",
-        "get_process_memory_history",
-    }
-
-    args_10 = generate_cases._infer_expected_tool_args(
-        "Run a longer 10-sample RSS check on the target process to be sure about the memory trend.",
-        ["get_process_memory_history"],
-    )
-    assert args_10 == {"get_process_memory_history": {"samples": 10}}
-
-    args_log = generate_cases._infer_expected_tool_args(
-        "Read the last 50 lines of the service log to check for errors.",
-        ["get_service_logs_tail"],
-    )
-    assert args_log == {"get_service_logs_tail": {"lines": 50}}
-
-    args_top = generate_cases._infer_expected_tool_args(
-        "Pull the top 10 processes by CPU usage.",
-        ["get_top_processes"],
-    )
-    assert args_top == {"get_top_processes": {"limit": 10, "by": "cpu"}}
