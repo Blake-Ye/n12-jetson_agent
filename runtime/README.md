@@ -1,16 +1,16 @@
 # Runtime
 
-本地存放 `llama.cpp` 推理引擎可执行文件。二进制与压缩包已通过 `.gitignore` 排除，不会提交到 Git。
+Store the local `llama.cpp` inference-engine executable here. Binaries and archives are excluded by `.gitignore` and will not be committed to Git.
 
-## Jetson Orin Nano 推荐布局
+## Recommended layout for Jetson Orin Nano
 
-将支持 Vulkan（或 CUDA）的 `llama.cpp` 放到本目录，例如：
+Place a CUDA (or Vulkan) build of `llama.cpp` in this directory, for example:
 
 ```text
-runtime/llama-vulkan-b12782/llama-b12782/llama-server
+runtime/llama-cuda-b12782/llama-b12782/llama-server
 ```
 
-然后直接运行项目根目录的启动脚本：
+Then run the startup script from the repository root:
 
 ```bash
 ./scripts/start_server.sh

@@ -1,10 +1,10 @@
 # Models
 
-本地存放 GGUF 模型权重文件。模型文件体积较大，已通过 `.gitignore` 排除，不会提交到 Git。
+Store local GGUF model weights here. Large model files are excluded by `.gitignore` and will not be committed to Git.
 
-## 当前使用模型
+## Current model
 
-* **Qwen3-4B-Instruct-2507 (Q4_K_M)**（非思考指令版，约 2.4 GB）
+* **Qwen3-4B-Instruct-2507 (Q4_K_M)** (non-thinking instruction model, about 2.4 GB)
 
 ```bash
 mkdir -p models/qwen3-4b
