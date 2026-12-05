@@ -249,23 +249,31 @@ def _infer_checks_from_question(question: str) -> list[str]:
     ):
         checks.append("service_health")
 
-    if any(
-        k in q_low
-        for k in (
-            "process memory",
-            "process rss",
-            "process's rss",
-            "resident memory",
-            "memory trend",
-            "memory growth",
-            "rss trend",
-            "rss sample",
-            "rss reading",
-            "rss check",
-            "内存趋势",
-            "常驻内存",
+    if (
+        any(
+            k in q_low
+            for k in (
+                "process memory",
+                "process rss",
+                "process's rss",
+                "resident memory",
+                "memory trend",
+                "memory growth",
+                "memory issue",
+                "rss trend",
+                "rss sample",
+                "rss reading",
+                "rss check",
+                "check memory",
+                "inspect memory",
+                "sampling memory",
+                "and memory",
+                "内存趋势",
+                "常驻内存",
+            )
         )
-    ) or (re.search(r"\brss\b", q_low) and "top " not in q_low and "sorted by rss" not in q_low):
+        or (re.search(r"\brss\b", q_low) and "top " not in q_low and "sorted by rss" not in q_low)
+    ):
         checks.append("process_memory")
 
     if any(
@@ -346,6 +354,81 @@ def _observable_scenarios_for_checks(checks: list[str]) -> list[str]:
     if "jetson_status" in check_set:
         observable.append("thermal_warning")
     return observable
+
+
+def _infer_expected_tool_args(question: str, required_tools: list[str]) -> dict[str, dict[str, Any]]:
+    """Extract explicit sampling/limit/line/sort constraints stated in the question."""
+    q_low = question.lower()
+    req_set = set(required_tools)
+    expected: dict[str, dict[str, Any]] = {}
+
+    if "get_process_memory_history" in req_set or "process_memory" in req_set:
+        for pat in (
+            r"\b(\d+)[-\s]+(?:quick\s+)?(?:rss|memory)\s+(?:samples?|readings?|checks?)\b",
+            r"\b(\d+)[-\s]+samples?\s+(?:rss|memory)\b",
+            r"\b(?:rss|resident\s+memory|process(?:'s)?\s+memory|memory)\s+(?:with\s+)?(\d+)\s+(?:samples?|times?|readings?)\b",
+            r"\bsample\s+(?:the\s+)?(?:target\s+)?(?:process(?:'s)?\s+)?(?:resident\s+memory|process\s+memory|rss)\s+(\d+)\s+times?\b",
+        ):
+            m = re.search(pat, q_low)
+            if m:
+                n = int(m.group(1))
+                if 3 <= n <= 10:
+                    expected["get_process_memory_history"] = {"samples": n}
+                break
+
+    if "get_process_cpu_history" in req_set or "process_cpu" in req_set:
+        for pat in (
+            r"\b(\d+)[-\s]+(?:quick\s+)?cpu\s+(?:samples?|readings?|checks?)\b",
+            r"\b(\d+)[-\s]+samples?\s+cpu\b",
+            r"\bcpu(?:\s+usage)?\s+(?:with\s+)?(\d+)\s+(?:samples?|times?|readings?)\b",
+            r"\bsample\s+(?:the\s+)?(?:target\s+)?(?:process(?:'s)?\s+)?cpu(?:\s+usage)?\s+(\d+)\s+times?\b",
+        ):
+            m = re.search(pat, q_low)
+            if m:
+                n = int(m.group(1))
+                if 3 <= n <= 10:
+                    expected["get_process_cpu_history"] = {"samples": n}
+                break
+
+    if "get_service_logs_tail" in req_set or "service_logs" in req_set:
+        for pat in (
+            r"\b(?:last|latest|recent)\s+(\d+)\s+(?:log\s+)?lines?\b",
+            r"\(last\s+(\d+)\s+lines?\)",
+        ):
+            m = re.search(pat, q_low)
+            if m:
+                n = int(m.group(1))
+                if 10 <= n <= 50:
+                    expected["get_service_logs_tail"] = {"lines": n}
+                break
+
+    if "get_top_processes" in req_set or "top_processes" in req_set:
+        top_args: dict[str, Any] = {}
+        m = re.search(r"\btop\s+(\d+)\b", q_low)
+        if m:
+            n = int(m.group(1))
+            if 1 <= n <= 10:
+                top_args["limit"] = n
+        asks_mem = bool(
+            re.search(
+                r"\b(?:top\s+(?:\d+\s+)?(?:memory|ram|rss)|sorted\s+by\s+(?:rss|memory|ram)|by\s+(?:rss|memory|ram)|memory-hungry|most\s+(?:ram|memory)|largest\s+rss|ram\s+consumers?)\b",
+                q_low,
+            )
+        )
+        asks_cpu = bool(
+            re.search(
+                r"\b(?:top\s+(?:\d+\s+)?cpu|sorted\s+by\s+cpu|by\s+cpu|most\s+cpu|heaviest\s+cpu|dominating\s+cpu|cpu\s+consumers?)\b",
+                q_low,
+            )
+        )
+        if asks_mem and not asks_cpu:
+            top_args["by"] = "rss"
+        elif asks_cpu and not asks_mem:
+            top_args["by"] = "cpu"
+        if top_args:
+            expected["get_top_processes"] = top_args
+
+    return expected
 
 
 def _make_snapshots_for_bucket(
@@ -603,11 +686,21 @@ def _make_snapshots_for_bucket(
     if bucket.name == "triage_multistep":
         second_sc = rng.choice(["healthy", "memory_growth"])
         second_exp = "healthy|info" if second_sc == "healthy" else "memory_growth"
-        second_tools = (
-            ["get_service_health", "get_process_memory_history"]
-            if second_sc == "memory_growth"
-            else ["get_service_health"]
+        inferred_followups = [c for c in _infer_checks_from_question(question) if c != "service_health"]
+        is_disjunctive = bool(
+            re.search(
+                r"\b(logs?|memory|rss|cpu|hardware|load|thermals?)\s*(?:or|/)\s*(logs?|memory|rss|cpu|hardware|load|thermals?)\b",
+                q_low,
+            )
         )
+        second_tools = ["get_service_health"]
+        if second_sc == "memory_growth":
+            second_tools.append("get_process_memory_history")
+        if inferred_followups and not is_disjunctive:
+            for chk in inferred_followups:
+                tool_name = _CHECK_TO_TOOL[chk]
+                if tool_name not in second_tools:
+                    second_tools.append(tool_name)
         return [
             {
                 "scenario": "service_unresponsive",
@@ -621,7 +714,7 @@ def _make_snapshots_for_bucket(
                 "scenario": second_sc,
                 "expected_status": second_exp,
                 "expected_action_code": _expected_action_code(second_exp),
-                "max_tool_calls": 3,
+                "max_tool_calls": max(3, len(second_tools)),
                 "required_tools": second_tools,
                 "snapshot": None,
             },
@@ -757,6 +850,10 @@ def generate_dataset(
                 exp_action = var.get("expected_action_code")
                 if exp_action is None:
                     exp_action = _expected_action_code(exp)
+                req_tools = var["required_tools"]
+                exp_tool_args = var.get("expected_tool_args")
+                if exp_tool_args is None:
+                    exp_tool_args = _infer_expected_tool_args(question, req_tools)
                 group_cases.append(
                     {
                         "case_id": f"n12-{case_idx:05d}",
@@ -768,7 +865,8 @@ def generate_dataset(
                         "expected_status": exp,
                         "expected_action_code": exp_action,
                         "max_tool_calls": var.get("max_tool_calls"),
-                        "required_tools": var["required_tools"],
+                        "required_tools": req_tools,
+                        "expected_tool_args": exp_tool_args or None,
                         "snapshot": var["snapshot"],
                     }
                 )

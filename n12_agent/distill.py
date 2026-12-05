@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -154,6 +155,177 @@ def _parse_allowed_values(raw: str | list[str] | tuple[str, ...] | None) -> set[
     return None
 
 
+_TOOL_DEFAULTS: dict[str, dict[str, Any]] = {
+    "get_process_memory_history": {"samples": 5},
+    "get_process_cpu_history": {"samples": 5},
+    "get_service_logs_tail": {"lines": 20},
+    "get_top_processes": {"by": "cpu", "limit": 5},
+}
+
+_COMPOSITE_ARG_MAP: dict[str, tuple[str, dict[str, tuple[str, Any]]]] = {
+    "get_process_memory_history": ("process_memory", {"samples": ("memory_samples", 5)}),
+    "get_process_cpu_history": ("process_cpu", {"samples": ("cpu_samples", 5)}),
+    "get_service_logs_tail": ("service_logs", {"lines": ("log_lines", 20)}),
+    "get_top_processes": ("top_processes", {"by": ("top_by", "cpu"), "limit": ("top_limit", 5)}),
+}
+
+_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_.])-?\d{1,3}(?:,\d{3})+(?:\.\d+)?|(?<![A-Za-z0-9_.])-?\d+(?:\.\d+)?(?![A-Za-z0-9_])")
+_EVIDENCE_ID_RE = re.compile(r"\bE\d{2,}\b")
+_IDENT_NUM_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9_/-]*\d+[A-Za-z0-9_.-]*\b")
+
+
+def _extract_numbers_from_text(text: str, *, strip_identifiers: bool = False) -> list[tuple[str, float]]:
+    cleaned = _EVIDENCE_ID_RE.sub(" ", text)
+    if strip_identifiers:
+        # Remove version/device identifiers like HTTP/1.1, cpu0, soc0, python3, Qwen3-1.7B,
+        # while preserving numbers with units like 25W, 80C, 50ms, 12000KiB, 5s.
+        cleaned = re.sub(r"\bHTTP/\d+(?:\.\d+)?\b", " ", cleaned)
+        cleaned = re.sub(r"\b[A-Za-z]+[-_/]?\d+(?:\.\d+)?[A-Za-z]*\b", " ", cleaned)
+    results: list[tuple[str, float]] = []
+    for match in _NUMBER_RE.finditer(cleaned):
+        raw = match.group(0)
+        try:
+            results.append((raw, float(raw.replace(",", ""))))
+        except ValueError:
+            continue
+    return results
+
+
+def _collect_observed_numbers(obj: Any, pool: set[float], *, parent_key: str = "") -> None:
+    if isinstance(obj, bool) or obj is None:
+        return
+    if parent_key in ("offsets_s", "sample_interval_s"):
+        # Only record the sampling span and sample count, not intermediate tick timestamps
+        # (so [0.0, 0.5, 1.0, 1.5, 2.0] never accidentally validates "1 to 2 KiB").
+        if isinstance(obj, list) and obj:
+            pool.add(float(len(obj)))
+            nums = [float(x) for x in obj if isinstance(x, (int, float)) and not isinstance(x, bool)]
+            if len(nums) >= 2:
+                pool.add(nums[-1] - nums[0])
+        return
+    if isinstance(obj, (int, float)):
+        pool.add(float(obj))
+        return
+    if isinstance(obj, str):
+        for _, val in _extract_numbers_from_text(obj, strip_identifiers=False):
+            pool.add(val)
+        return
+    if isinstance(obj, list):
+        pool.add(float(len(obj)))
+        numeric_items = [float(x) for x in obj if isinstance(x, (int, float)) and not isinstance(x, bool)]
+        if numeric_items:
+            pool.add(min(numeric_items))
+            pool.add(max(numeric_items))
+            pool.add(sum(numeric_items) / len(numeric_items))
+            pool.add(numeric_items[-1] - numeric_items[0])
+            pool.add(abs(numeric_items[-1] - numeric_items[0]))
+        for item in obj:
+            _collect_observed_numbers(item, pool)
+        return
+    if isinstance(obj, dict):
+        numeric_vals = [
+            float(v)
+            for k, v in obj.items()
+            if k not in ("offsets_s", "sample_interval_s")
+            and isinstance(v, (int, float))
+            and not isinstance(v, bool)
+        ]
+        if numeric_vals:
+            pool.add(min(numeric_vals))
+            pool.add(max(numeric_vals))
+        for k, val in obj.items():
+            _collect_observed_numbers(val, pool, parent_key=str(k))
+
+
+def _expand_unit_conversions(base_numbers: set[float]) -> set[float]:
+    expanded = set(base_numbers)
+    for v in base_numbers:
+        av = abs(v)
+        expanded.add(av)
+        for factor in (1000.0, 1024.0, 1_000_000.0, 1024.0 * 1024.0):
+            expanded.add(v / factor)
+            expanded.add(av / factor)
+        expanded.add(v * 1000.0)
+        expanded.add(v * 1024.0)
+    return expanded
+
+
+def _validate_summary_numbers(record: RunRecord) -> tuple[bool, str]:
+    """Reject numeric claims in diagnosis.summary unsupported by observations."""
+    if record.diagnosis is None or not record.observations:
+        return True, "ok"
+
+    base_pool: set[float] = {0.0, 80.0}
+    for _, val in _extract_numbers_from_text(record.question, strip_identifiers=False):
+        base_pool.add(val)
+    for obs in record.observations:
+        if not obs.ok:
+            continue
+        _collect_observed_numbers(obs.arguments, base_pool)
+        _collect_observed_numbers(obs.data, base_pool)
+
+    allowed = _expand_unit_conversions(base_pool)
+    summary_nums = _extract_numbers_from_text(record.diagnosis.summary, strip_identifiers=True)
+    for raw, val in summary_nums:
+        if any(abs(val - ref) <= max(0.15, abs(ref) * 0.025) for ref in allowed):
+            continue
+        return (
+            False,
+            f"ungrounded numeric claim in summary: {raw!r} not supported by observations",
+        )
+    return True, "ok"
+
+
+def _validate_expected_tool_args(
+    record: RunRecord,
+    expected_tool_args: dict[str, dict[str, Any]],
+) -> tuple[bool, str]:
+    """Verify that called tools honored explicit argument constraints from the case."""
+    calls: list[tuple[str, dict[str, Any]]] = []
+    if record.observations:
+        for obs in record.observations:
+            calls.append((obs.tool, obs.arguments if isinstance(obs.arguments, dict) else {}))
+    else:
+        for step in record.path:
+            tool = step.get("tool")
+            args = step.get("arguments")
+            if isinstance(tool, str) and tool:
+                calls.append((tool, args if isinstance(args, dict) else {}))
+
+    for tool_name, req_args in expected_tool_args.items():
+        if not isinstance(req_args, dict) or not req_args:
+            continue
+        defaults = _TOOL_DEFAULTS.get(tool_name, {})
+        matched = False
+        observed_for_tool: list[dict[str, Any]] = []
+
+        for called_name, called_args in calls:
+            if called_name == tool_name:
+                effective = {**defaults, **called_args}
+                observed_for_tool.append(effective)
+                if all(effective.get(k) == v for k, v in req_args.items()):
+                    matched = True
+                    break
+            elif called_name == "collect_service_diagnostics" and tool_name in _COMPOSITE_ARG_MAP:
+                check_name, arg_map = _COMPOSITE_ARG_MAP[tool_name]
+                checks_arg = called_args.get("checks")
+                if isinstance(checks_arg, list) and check_name in checks_arg:
+                    effective = {}
+                    for atomic_key, (comp_key, comp_default) in arg_map.items():
+                        effective[atomic_key] = called_args.get(comp_key, comp_default)
+                    observed_for_tool.append(effective)
+                    if all(effective.get(k) == v for k, v in req_args.items()):
+                        matched = True
+                        break
+
+        if not matched:
+            return (
+                False,
+                f"tool argument mismatch for {tool_name}: expected {req_args!r}, observed {observed_for_tool!r}",
+            )
+    return True, "ok"
+
+
 def validate_distill_record(
     record: RunRecord,
     expected_status: str | list[str] | tuple[str, ...] | None = None,
@@ -161,6 +333,7 @@ def validate_distill_record(
     allow_retries: bool = False,
     expected_action_code: str | list[str] | tuple[str, ...] | None = None,
     max_tool_calls: int | None = None,
+    expected_tool_args: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[bool, str]:
     """Validate a teacher RunRecord for distillation quality and grounding."""
     if record.outcome not in _VALID_OUTCOMES:
@@ -221,6 +394,15 @@ def validate_distill_record(
         ]
         if missing:
             return False, f"missing required tools: {missing}"
+
+    if expected_tool_args:
+        ok_args, reason_args = _validate_expected_tool_args(record, expected_tool_args)
+        if not ok_args:
+            return False, reason_args
+
+    ok_nums, reason_nums = _validate_summary_numbers(record)
+    if not ok_nums:
+        return False, reason_nums
 
     return True, "ok"
 
@@ -337,6 +519,10 @@ def distill_cases(
             expected_action_code = case.get("expected_action_code") or case.get("gold_action_code")
             raw_max_calls = case.get("max_tool_calls")
             max_tool_calls = int(raw_max_calls) if raw_max_calls not in (None, "") else None
+            raw_tool_args = case.get("expected_tool_args")
+            if isinstance(raw_tool_args, str):
+                raw_tool_args = _parse_json_field(raw_tool_args)
+            expected_tool_args = raw_tool_args if isinstance(raw_tool_args, dict) else None
             case_backend = str(case.get("backend") or backend)
 
             try:
@@ -362,6 +548,7 @@ def distill_cases(
                 required_tools=required_tools,
                 expected_action_code=expected_action_code,
                 max_tool_calls=max_tool_calls,
+                expected_tool_args=expected_tool_args,
             )
             if not ok:
                 rejected += 1
