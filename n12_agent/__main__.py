@@ -22,7 +22,7 @@ from n12_agent.prompts import PROFILES  # noqa: E402
 from n12_agent.schemas import SCENARIOS, RunRecord  # noqa: E402
 from n12_agent.telemetry import JetsonTelemetry, ReplayTelemetry, Telemetry  # noqa: E402
 
-DEFAULT_QUESTION = "检查当前服务健康状态、资源占用和 Jetson 系统状态。"
+DEFAULT_QUESTION = "Check current service health, resource usage, and Jetson system status."
 
 _TEST_SCENARIO_CONFIG: dict[str, tuple[list[str], dict[str, Any]]] = {
     "healthy": (

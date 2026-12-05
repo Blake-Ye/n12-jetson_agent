@@ -243,8 +243,6 @@ def _infer_checks_from_question(question: str) -> list[str]:
             "http",
             "reachable",
             "reachability",
-            "服务健康",
-            "健康接口",
         )
     ):
         checks.append("service_health")
@@ -268,8 +266,6 @@ def _infer_checks_from_question(question: str) -> list[str]:
                 "inspect memory",
                 "sampling memory",
                 "and memory",
-                "内存趋势",
-                "常驻内存",
             )
         )
         or (re.search(r"\brss\b", q_low) and "top " not in q_low and "sorted by rss" not in q_low)
@@ -283,15 +279,13 @@ def _infer_checks_from_question(question: str) -> list[str]:
             "cpu trend",
             "cpu sample",
             "cpu usage",
-            "进程 cpu",
-            "进程cpu",
         )
     ) and not re.search(r"\btop\s+\d*\s*cpu", q_low) and "top processes" not in q_low:
         checks.append("process_cpu")
     elif "process cpu" in q_low or "cpu trend" in q_low:
         checks.append("process_cpu")
 
-    if any(k in q_low for k in ("gpu", "power", "功耗", "显卡")):
+    if any(k in q_low for k in ("gpu", "power")):
         checks.append("gpu_and_power")
 
     if any(
@@ -310,9 +304,6 @@ def _infer_checks_from_question(question: str) -> list[str]:
             "available memory",
             "available system memory",
             "nvme",
-            "板卡",
-            "温度",
-            "风扇",
         )
     ):
         checks.append("jetson_status")
@@ -329,12 +320,11 @@ def _infer_checks_from_question(question: str) -> list[str]:
             "heaviest",
             "memory-hungry",
             "ram consumer",
-            "占用最高",
         )
     ) or re.search(r"\btop\s+\d+\b", q_low):
         checks.append("top_processes")
 
-    if any(k in q_low for k in ("log", "logs", "日志")):
+    if any(k in q_low for k in ("log", "logs")):
         checks.append("service_logs")
 
     # Preserve canonical order and deduplicate
@@ -641,7 +631,7 @@ def _make_snapshots_for_bucket(
         ]
 
     if bucket.name == "single_top_or_logs":
-        if any(k in q_low for k in ("log", "error", "日志", "报错", "异常")):
+        if any(k in q_low for k in ("log", "error")):
             sc = rng.choice(["healthy", "service_unresponsive"])
             exp = "healthy|info" if sc == "healthy" else "service_unresponsive"
             return [

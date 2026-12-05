@@ -28,7 +28,7 @@ def _sample_record(
         model="deepseek-v4.1-flash",
         telemetry_source="synthetic_replay",
         system_prompt_sha256="abc",
-        question="进程内存还涨不涨？",
+        question="Is process memory still growing?",
         elapsed_ms=500.0,
         prompt_tokens=900,
         completion_tokens=120,
@@ -55,7 +55,7 @@ def _sample_record(
         failure=failure,
         events=[
             {"role": "system", "content": build_system_prompt("prompt", "deepseek-v4.1-flash")},
-            {"role": "user", "content": "进程内存还涨不涨？"},
+            {"role": "user", "content": "Is process memory still growing?"},
             {"role": "assistant", "content": '{"status":"memory_growth"}'},
         ],
     )
@@ -95,7 +95,7 @@ def test_validate_distill_record_rejects_ungrounded_evidence_ids():
         model="deepseek-v4.1-flash",
         telemetry_source="synthetic_replay",
         system_prompt_sha256="abc",
-        question="看看日志",
+        question="Check the service logs.",
         elapsed_ms=200.0,
         tool_calls=1,
         outcome="answered",
@@ -138,7 +138,7 @@ def test_validate_distill_record_required_tools_and_composite_equivalence():
         model="deepseek-v4.1-flash",
         telemetry_source="synthetic_replay",
         system_prompt_sha256="abc",
-        question="检查健康和内存",
+        question="Check service health and memory.",
         elapsed_ms=400.0,
         tool_calls=1,
         outcome="answered",
@@ -211,7 +211,7 @@ def test_export_sft_replaces_long_prompt_with_short_base_prompt():
     assert sft["student_model"] == "Qwen3-1.7B"
     assert sft["messages"][0]["role"] == "system"
     assert sft["messages"][0]["content"] == build_system_prompt("base", "Qwen3-1.7B")
-    assert sft["messages"][1]["content"] == "进程内存还涨不涨？"
+    assert sft["messages"][1]["content"] == "Is process memory still growing?"
     assert len(sft["parsed_tools"]) == 1
     assert sft["parsed_tools"][0]["name"] == "get_process_memory_history"
     assert sft["parsed_tools"][0]["arguments"] == {"samples": 5}
@@ -219,7 +219,7 @@ def test_export_sft_replaces_long_prompt_with_short_base_prompt():
     # Deep copy guarantee: mutating exported messages does not mutate original record.events
     sft["messages"][1]["content"] = "MUTATED"
     assert record.events[0]["content"] == original_system
-    assert record.events[1]["content"] == "进程内存还涨不涨？"
+    assert record.events[1]["content"] == "Is process memory still growing?"
 
 
 def test_distill_cases_validates_appends_jsonl_and_reports_counts(tmp_path: Path):
@@ -242,7 +242,7 @@ def test_distill_cases_validates_appends_jsonl_and_reports_counts(tmp_path: Path
             for part in msg.parts
         )
         if not has_tool_return:
-            if "温度" in user_text:
+            if "temperature" in user_text:
                 return ModelResponse(
                     parts=[
                         ToolCallPart(
@@ -251,11 +251,11 @@ def test_distill_cases_validates_appends_jsonl_and_reports_counts(tmp_path: Path
                         )
                     ]
                 )
-            if "故障" in user_text:
+            if "failure" in user_text:
                 raise RuntimeError("teacher API error")
             return ModelResponse(parts=[ToolCallPart("get_process_memory_history", {"samples": 5})])
 
-        if "温度" in user_text:
+        if "temperature" in user_text:
             return ModelResponse(
                 parts=[
                     ToolCallPart(
@@ -288,7 +288,7 @@ def test_distill_cases_validates_appends_jsonl_and_reports_counts(tmp_path: Path
         {
             "case_id": "c-accept",
             "group_id": "grp-1",
-            "question": "检查服务和温度",
+            "question": "Check service health and temperature.",
             "scenario": "thermal_warning",
             "expected_status": "thermal_warning",
             "required_tools": ["get_service_health", "get_jetson_status"],
@@ -296,7 +296,7 @@ def test_distill_cases_validates_appends_jsonl_and_reports_counts(tmp_path: Path
         {
             "case_id": "c-mismatch",
             "group_id": "grp-1",
-            "question": "进程内存还涨不涨？",
+            "question": "Is process memory still growing?",
             "scenario": "memory_growth",
             "expected_status": "memory_growth",
             "required_tools": ["get_process_memory_history"],
@@ -304,7 +304,7 @@ def test_distill_cases_validates_appends_jsonl_and_reports_counts(tmp_path: Path
         {
             "case_id": "c-fail",
             "group_id": "grp-2",
-            "question": "触发故障",
+            "question": "Trigger failure.",
             "scenario": "healthy",
             "expected_status": "healthy",
         },
@@ -365,7 +365,7 @@ def test_distill_cases_handles_csv_style_fields_and_direct_info_reply(tmp_path: 
             {
                 "case_id": "csv-1",
                 "group_id": "grp-csv",
-                "user_prompt": "你能做什么？",
+                "user_prompt": "What can you do?",
                 "gold_status": "info",
                 "required_checks_json": "",
                 "snapshot_json": "",
@@ -395,7 +395,7 @@ def test_validate_distill_record_rejects_retries_and_invalid_json_by_default():
         update={
             "events": [
                 {"role": "system", "content": build_system_prompt("prompt", "deepseek-v4.1-flash")},
-                {"role": "user", "content": "进程内存还涨不涨？"},
+                {"role": "user", "content": "Is process memory still growing?"},
                 {
                     "role": "assistant",
                     "content": None,
@@ -428,7 +428,7 @@ def test_validate_distill_record_rejects_failed_subcheck_when_not_unresolved():
         model="deepseek-v4.1-flash",
         telemetry_source="synthetic_replay",
         system_prompt_sha256="abc",
-        question="检查健康和内存",
+        question="Check service health and memory.",
         elapsed_ms=350.0,
         tool_calls=1,
         outcome="answered",

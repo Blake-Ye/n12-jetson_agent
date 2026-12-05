@@ -52,7 +52,7 @@ def test_agent_executes_tool_and_validates_evidence_ids():
         )
 
     record = run_diagnostic(
-        question="看看进程内存趋势",
+        question="Check the process memory trend.",
         model=FunctionModel(fake_llm),
         model_name="fake",
         telemetry=ReplayTelemetry("memory_growth"),
@@ -92,7 +92,7 @@ def test_agent_rejects_out_of_range_samples_and_retries():
         )
 
     record = run_diagnostic(
-        question="采 15 次 RSS",
+        question="Sample RSS 15 times.",
         model=FunctionModel(fake_llm),
         model_name="fake",
         telemetry=ReplayTelemetry("healthy"),
@@ -124,7 +124,7 @@ def test_agent_registers_all_eight_read_only_tools():
         )
 
     record = run_diagnostic(
-        question="你能做什么？",
+        question="What can you do?",
         model=FunctionModel(inspect_tools),
         model_name="fake",
         telemetry=ReplayTelemetry("info"),
@@ -149,7 +149,7 @@ def test_agent_registers_all_eight_read_only_tools():
     expected_prompt = build_system_prompt("prompt", "fake")
     assert record.system_prompt_sha256 == hashlib.sha256(expected_prompt.encode("utf-8")).hexdigest()
     assert record.events[0] == {"role": "system", "content": expected_prompt}
-    assert record.events[1] == {"role": "user", "content": "你能做什么？"}
+    assert record.events[1] == {"role": "user", "content": "What can you do?"}
     assert record.events[-1]["role"] == "assistant"
 
 
@@ -179,7 +179,7 @@ def test_agent_handles_unavailable_tool_gracefully_as_unresolved():
         snapshot={"service_logs": {"ok": False, "error": "Service log path is unconfigured"}},
     )
     record = run_diagnostic(
-        question="看看最近 20 行服务日志",
+        question="Check the last 20 lines of the service log.",
         model=FunctionModel(fake_llm),
         model_name="fake",
         telemetry=telemetry,
@@ -223,7 +223,7 @@ def test_agent_executes_composite_tool_and_records_normalized_events():
         )
 
     record = run_diagnostic(
-        question="检查服务健康、GPU 功耗和板卡温度",
+        question="Check service health, GPU power, and board temperatures.",
         model=FunctionModel(fake_llm),
         model_name="fake",
         telemetry=ReplayTelemetry("thermal_warning"),
@@ -256,7 +256,7 @@ def test_agent_returns_failed_record_when_model_raises():
         raise RuntimeError("backend connection refused")
 
     record = run_diagnostic(
-        question="检查服务健康",
+        question="Check service health.",
         model=FunctionModel(failing_llm),
         model_name="fake",
         telemetry=ReplayTelemetry("healthy"),
@@ -267,7 +267,7 @@ def test_agent_returns_failed_record_when_model_raises():
     assert record.diagnosis is None
     assert record.failure is not None
     assert record.events[0]["role"] == "system"
-    assert record.events[1] == {"role": "user", "content": "检查服务健康"}
+    assert record.events[1] == {"role": "user", "content": "Check service health."}
 
 
 def test_jetson_deps_sequential_evidence_ids_and_create_agent():
@@ -313,7 +313,7 @@ def test_agent_executes_remaining_atomic_tools_with_sequential_ids():
         )
 
     record = run_diagnostic(
-        question="全面检查服务健康、CPU、GPU、板卡和进程",
+        question="Check service health, CPU, GPU, Jetson status, and top processes.",
         model=FunctionModel(fake_llm),
         model_name="fake",
         telemetry=ReplayTelemetry("high_load"),
@@ -383,7 +383,7 @@ def test_agent_composite_all_checks_failed_rejects_citing_failed_evidence():
         },
     )
     record = run_diagnostic(
-        question="检查健康和日志",
+        question="Check service health and logs.",
         model=FunctionModel(fake_llm),
         model_name="fake",
         telemetry=telemetry,
@@ -426,7 +426,7 @@ def test_agent_recovers_and_normalizes_events_after_malformed_json_tool_call():
         )
 
     record = run_diagnostic(
-        question="看看进程内存趋势",
+        question="Check the process memory trend.",
         model=FunctionModel(fake_llm),
         model_name="fake",
         telemetry=ReplayTelemetry("memory_growth"),
@@ -526,7 +526,7 @@ def test_run_diagnostic_preserves_evidence_id_order_for_parallel_tools():
         )
 
     record = run_diagnostic(
-        question="并行检查服务和板卡状态",
+        question="Check service health and Jetson status in parallel.",
         model=FunctionModel(fake_llm),
         model_name="fake",
         telemetry=_StaggeredTelemetry("healthy"),
@@ -543,7 +543,7 @@ def test_agent_enforces_max_tool_calls_limit():
         return ModelResponse(parts=[ToolCallPart("get_service_health", {})])
 
     record = run_diagnostic(
-        question="你有什么工具",
+        question="What tools do you have?",
         model=FunctionModel(runaway_llm),
         model_name="fake",
         telemetry=ReplayTelemetry("healthy"),

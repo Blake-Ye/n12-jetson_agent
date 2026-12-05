@@ -26,7 +26,7 @@ def _run_cli(args: list[str], stdin_text: str | None = None) -> subprocess.Compl
 def test_cli_single_run_with_test_backend():
     proc = _run_cli(
         [
-            "检查服务健康",
+            "Check service health.",
             "--backend",
             "test",
             "--telemetry",
@@ -49,7 +49,7 @@ def test_cli_pretty_trace_and_log_append(tmp_path: Path):
     log_file = tmp_path / "logs" / "runs.jsonl"
     proc1 = _run_cli(
         [
-            "进程内存还在涨吗？",
+            "Is process memory still growing?",
             "--backend",
             "test",
             "--telemetry",
@@ -72,7 +72,7 @@ def test_cli_pretty_trace_and_log_append(tmp_path: Path):
 
     proc2 = _run_cli(
         [
-            "什么是只读诊断代理？",
+            "What is a read-only diagnostic agent?",
             "--backend",
             "test",
             "--telemetry",
@@ -120,13 +120,13 @@ def test_cli_chat_mode(tmp_path: Path):
             "--log",
             str(log_file),
         ],
-        stdin_text="检查服务健康\n\nquit\n",
+        stdin_text="Check service health.\n\nquit\n",
     )
     assert proc.returncode == 0, proc.stderr
     assert "healthy" in proc.stdout
     lines = log_file.read_text(encoding="utf-8").splitlines()
     assert len(lines) == 1
-    assert json.loads(lines[0])["question"] == "检查服务健康"
+    assert json.loads(lines[0])["question"] == "Check service health."
 
 
 def test_cli_distill_with_json_and_jsonl(tmp_path: Path, monkeypatch):
@@ -136,7 +136,7 @@ def test_cli_distill_with_json_and_jsonl(tmp_path: Path, monkeypatch):
         {
             "case_id": "d-001",
             "group_id": "g-001",
-            "question": "检查服务健康",
+            "question": "Check service health.",
             "scenario": "healthy",
             "expected_status": "healthy",
             "required_tools": ["get_service_health"],
@@ -196,7 +196,7 @@ def test_cli_distill_subprocess_jsonl(tmp_path: Path):
         json.dumps(
             {
                 "case_id": "d-test-1",
-                "question": "检查服务健康",
+                "question": "Check service health.",
                 "scenario": "healthy",
                 "expected_status": "healthy",
             },
@@ -225,7 +225,7 @@ def test_cli_distill_subprocess_jsonl(tmp_path: Path):
 def test_cli_error_exit_codes(tmp_path: Path):
     # Missing DEEPSEEK_API_KEY
     proc_key = subprocess.run(
-        [sys.executable, "-m", "n12_agent", "检查服务健康", "--backend", "deepseek"],
+        [sys.executable, "-m", "n12_agent", "Check service health.", "--backend", "deepseek"],
         capture_output=True,
         text=True,
         check=False,
@@ -278,7 +278,7 @@ def test_cli_failed_run_exits_one_and_jetson_test_exits_zero(tmp_path: Path, mon
     monkeypatch.setattr(cli_main, "run_diagnostic", fake_failed_run)
     exit_code = cli_main.main(
         [
-            "检查服务健康",
+            "Check service health.",
             "--backend",
             "test",
             "--case-id",
@@ -294,7 +294,7 @@ def test_cli_failed_run_exits_one_and_jetson_test_exits_zero(tmp_path: Path, mon
 
     proc_jetson = _run_cli(
         [
-            "检查 Jetson 状态",
+            "Check Jetson status.",
             "--backend",
             "test",
             "--telemetry",
