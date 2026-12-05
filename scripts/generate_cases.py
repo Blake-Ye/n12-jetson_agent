@@ -450,12 +450,19 @@ def generate_dataset(
     model: str = "deepseek-flash",
     seed: int = 42,
     batch_size: int = 25,
+    questions_file: Path | None = None,
 ) -> dict[str, int]:
-    _load_dotenv()
-    api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
-    if not api_key:
-        raise ValueError("DEEPSEEK_API_KEY is required (set in .env or environment)")
-    base_url = os.getenv("DEEPSEEK_BASE_URL", DEFAULT_DEEPSEEK_BASE_URL).strip() or DEFAULT_DEEPSEEK_BASE_URL
+    preloaded_questions: dict[str, list[str]] | None = None
+    api_key = ""
+    base_url = DEFAULT_DEEPSEEK_BASE_URL
+    if questions_file is not None:
+        preloaded_questions = json.loads(questions_file.read_text(encoding="utf-8"))
+    else:
+        _load_dotenv()
+        api_key = os.getenv("DEEPSEEK_API_KEY", "").strip()
+        if not api_key:
+            raise ValueError("DEEPSEEK_API_KEY is required (set in .env or environment)")
+        base_url = os.getenv("DEEPSEEK_BASE_URL", DEFAULT_DEEPSEEK_BASE_URL).strip() or DEFAULT_DEEPSEEK_BASE_URL
 
     rng = random.Random(seed)
     seen_questions: set[str] = set()
@@ -463,25 +470,33 @@ def generate_dataset(
     case_idx = 0
 
     for bucket in BUCKETS:
-        target_for_bucket = max(2, round(total_cases * bucket.weight))
-        # Paired buckets emit 2 cases per unique prompt
-        prompts_needed = max(1, (target_for_bucket + 1) // 2) if bucket.paired_observations else target_for_bucket
-        collected_prompts: list[str] = []
-
-        attempts = 0
-        while len(collected_prompts) < prompts_needed and attempts < 10:
-            attempts += 1
-            ask_n = min(batch_size, max(5, prompts_needed - len(collected_prompts) + 3))
-            prompt = _build_gen_prompt(bucket, ask_n, lang)
-            raw_list = _call_deepseek_flash(prompt, api_key=api_key, base_url=base_url, model=model)
-            for q in raw_list:
+        if preloaded_questions is not None:
+            collected_prompts = []
+            for q in preloaded_questions.get(bucket.name, []):
                 key = _norm_key(q)
-                if not key or key in seen_questions:
-                    continue
-                seen_questions.add(key)
-                collected_prompts.append(q)
-                if len(collected_prompts) >= prompts_needed:
-                    break
+                if key and key not in seen_questions:
+                    seen_questions.add(key)
+                    collected_prompts.append(q.strip())
+        else:
+            target_for_bucket = max(2, round(total_cases * bucket.weight))
+            # Paired buckets emit 2 cases per unique prompt
+            prompts_needed = max(1, (target_for_bucket + 1) // 2) if bucket.paired_observations else target_for_bucket
+            collected_prompts = []
+
+            attempts = 0
+            while len(collected_prompts) < prompts_needed and attempts < 10:
+                attempts += 1
+                ask_n = min(batch_size, max(5, prompts_needed - len(collected_prompts) + 3))
+                prompt = _build_gen_prompt(bucket, ask_n, lang)
+                raw_list = _call_deepseek_flash(prompt, api_key=api_key, base_url=base_url, model=model)
+                for q in raw_list:
+                    key = _norm_key(q)
+                    if not key or key in seen_questions:
+                        continue
+                    seen_questions.add(key)
+                    collected_prompts.append(q)
+                    if len(collected_prompts) >= prompts_needed:
+                        break
 
         for p_idx, question in enumerate(collected_prompts):
             group_id = f"{bucket.name}-g{p_idx:04d}-{hashlib.sha1(question.encode()).hexdigest()[:6]}"
@@ -548,6 +563,7 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, default=Path("outputs/cases"), help="Output directory")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--batch-size", type=int, default=25, help="Prompts requested per API call")
+    parser.add_argument("--questions-file", type=Path, help="Optional pre-generated questions JSON file (skips API question generation)")
     args = parser.parse_args()
 
     try:
@@ -558,6 +574,7 @@ def main() -> int:
             model=args.model,
             seed=args.seed,
             batch_size=args.batch_size,
+            questions_file=args.questions_file,
         )
     except (ValueError, urllib.error.URLError, json.JSONDecodeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
