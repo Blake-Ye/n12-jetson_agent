@@ -3,8 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LLAMA_SERVER="${LLAMA_SERVER:-$ROOT_DIR/runtime/llama-cuda-b12782/llama-b12782/llama-server}"
-MODEL_PATH="${MODEL_PATH:-$ROOT_DIR/models/qwen3-4b/Qwen3-4B-Instruct-2507-Q4_K_M.gguf}"
-ALIAS="${ALIAS:-Qwen3-4B-Instruct-2507}"
+MODEL_PATH="${MODEL_PATH:-$ROOT_DIR/models/qwen3-1.7b/Qwen3-1.7B-Q4_K_M.gguf}"
+ALIAS="${ALIAS:-Qwen3-1.7B}"
 PORT="${PORT:-8080}"
 CTX="${CTX:-2048}"
 
@@ -19,4 +19,6 @@ exec "$LLAMA_SERVER" \
   -ngl 99 \
   -fa on \
   -ctk q8_0 \
-  -ctv q8_0
+  -ctv q8_0 \
+  --jinja \
+  --reasoning-budget 0

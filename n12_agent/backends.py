@@ -11,7 +11,7 @@ from pydantic_ai.providers.openai import OpenAIProvider
 
 BackendKind = Literal["local", "deepseek", "test"]
 
-DEFAULT_LOCAL_MODEL = "Qwen3-4B-Instruct-2507"
+DEFAULT_LOCAL_MODEL = "Qwen3-1.7B"
 DEFAULT_DEEPSEEK_MODEL = "deepseek-chat"
 DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
 
