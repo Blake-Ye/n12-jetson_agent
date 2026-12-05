@@ -1,0 +1,382 @@
+"""Tests for TinyAgent-style DeepSeek distillation validator and SFT exporter."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+
+from n12_agent.distill import distill_cases, export_sft_record, validate_distill_record
+from n12_agent.prompts import build_system_prompt
+from n12_agent.schemas import DiagnosisOutput, RunRecord, ToolObservation
+
+
+def _sample_record(
+    status: str = "memory_growth",
+    outcome: str = "answered",
+    failure: dict | str | None = None,
+    evidence_ids: list[str] | None = None,
+) -> RunRecord:
+    return RunRecord(
+        run_id="r1",
+        case_id="c1",
+        group_id="g1",
+        profile="prompt",
+        backend="deepseek",
+        model="deepseek-v4.1-flash",
+        telemetry_source="synthetic_replay",
+        system_prompt_sha256="abc",
+        question="进程内存还涨不涨？",
+        elapsed_ms=500.0,
+        prompt_tokens=900,
+        completion_tokens=120,
+        tool_calls=1,
+        retries=0,
+        outcome=outcome,
+        path=[
+            {
+                "step": 1,
+                "tool": "get_process_memory_history",
+                "arguments": {"samples": 5},
+                "evidence_id": "E001",
+                "ok": True,
+            }
+        ],
+        diagnosis=None
+        if outcome == "failed"
+        else DiagnosisOutput(
+            status=status,
+            action_code="inspect_memory",
+            evidence_ids=["E001"] if evidence_ids is None else evidence_ids,
+            summary="RSS rising.",
+        ),
+        failure=failure,
+        events=[
+            {"role": "system", "content": build_system_prompt("prompt", "deepseek-v4.1-flash")},
+            {"role": "user", "content": "进程内存还涨不涨？"},
+            {"role": "assistant", "content": '{"status":"memory_growth"}'},
+        ],
+    )
+
+
+def test_validate_distill_record_rejects_status_mismatch():
+    ok, reason = validate_distill_record(_sample_record("healthy"), expected_status="memory_growth")
+    assert not ok and "status" in reason
+    ok2, _ = validate_distill_record(_sample_record("memory_growth"), expected_status="memory_growth")
+    assert ok2
+
+
+def test_validate_distill_record_rejects_failed_run():
+    failed = _sample_record(outcome="failed", failure={"type": "RuntimeError", "message": "boom"})
+    ok, reason = validate_distill_record(failed)
+    assert not ok
+    assert "failed" in reason or "outcome" in reason
+
+    answered_with_failure = _sample_record(outcome="answered", failure="unexpected error")
+    ok2, reason2 = validate_distill_record(answered_with_failure)
+    assert not ok2
+    assert "failure" in reason2
+
+
+def test_validate_distill_record_rejects_ungrounded_evidence_ids():
+    fabricated = _sample_record(evidence_ids=["E999"])
+    ok, reason = validate_distill_record(fabricated)
+    assert not ok
+    assert "evidence" in reason
+
+    # Failed observation must not count as valid evidence
+    failed_obs_record = RunRecord(
+        run_id="r2",
+        case_id="c2",
+        profile="prompt",
+        backend="deepseek",
+        model="deepseek-v4.1-flash",
+        telemetry_source="synthetic_replay",
+        system_prompt_sha256="abc",
+        question="看看日志",
+        elapsed_ms=200.0,
+        tool_calls=1,
+        outcome="answered",
+        path=[
+            {
+                "evidence_id": "E001",
+                "tool": "get_service_logs_tail",
+                "arguments": {"lines": 20},
+                "ok": False,
+            }
+        ],
+        observations=[
+            ToolObservation(
+                evidence_id="E001",
+                tool="get_service_logs_tail",
+                arguments={"lines": 20},
+                ok=False,
+                error="unconfigured",
+            )
+        ],
+        diagnosis=DiagnosisOutput(
+            status="healthy",
+            action_code="none",
+            evidence_ids=["E001"],
+            summary="Logs look ok.",
+        ),
+        events=[],
+    )
+    ok_failed_obs, reason_failed_obs = validate_distill_record(failed_obs_record)
+    assert not ok_failed_obs
+    assert "evidence" in reason_failed_obs
+
+
+def test_validate_distill_record_required_tools_and_composite_equivalence():
+    composite_record = RunRecord(
+        run_id="r3",
+        case_id="c3",
+        profile="prompt",
+        backend="deepseek",
+        model="deepseek-v4.1-flash",
+        telemetry_source="synthetic_replay",
+        system_prompt_sha256="abc",
+        question="检查健康和内存",
+        elapsed_ms=400.0,
+        tool_calls=1,
+        outcome="answered",
+        path=[
+            {
+                "evidence_id": "E001",
+                "tool": "collect_service_diagnostics",
+                "arguments": {"checks": ["service_health", "process_memory"]},
+                "ok": True,
+            }
+        ],
+        observations=[
+            ToolObservation(
+                evidence_id="E001",
+                tool="collect_service_diagnostics",
+                arguments={"checks": ["service_health", "process_memory"]},
+                ok=True,
+                data={"checks": {"service_health": {"ok": True}, "process_memory": {"ok": True}}},
+            )
+        ],
+        diagnosis=DiagnosisOutput(
+            status="memory_growth",
+            action_code="inspect_memory",
+            evidence_ids=["E001"],
+            summary="Health ok, RSS rising.",
+        ),
+        events=[],
+    )
+
+    ok_equiv, reason_equiv = validate_distill_record(
+        composite_record,
+        expected_status="memory_growth",
+        required_tools=["get_service_health", "get_process_memory_history"],
+    )
+    assert ok_equiv, reason_equiv
+
+    ok_missing, reason_missing = validate_distill_record(
+        composite_record,
+        required_tools=["get_service_health", "get_jetson_status"],
+    )
+    assert not ok_missing
+    assert "get_jetson_status" in reason_missing
+
+    # Atomic tool must NOT satisfy requiring collect_service_diagnostics explicitly
+    ok_composite_req, reason_composite_req = validate_distill_record(
+        _sample_record(),
+        required_tools=["collect_service_diagnostics"],
+    )
+    assert not ok_composite_req
+    assert "collect_service_diagnostics" in reason_composite_req
+
+
+def test_export_sft_replaces_long_prompt_with_short_base_prompt():
+    record = _sample_record()
+    original_system = record.events[0]["content"]
+
+    sft = export_sft_record(record, student_model_name="Qwen3-1.7B", group_id="custom-group")
+
+    assert set(sft.keys()) == {
+        "case_id",
+        "group_id",
+        "teacher_model",
+        "student_model",
+        "messages",
+        "parsed_tools",
+    }
+    assert sft["case_id"] == "c1"
+    assert sft["group_id"] == "custom-group"
+    assert sft["teacher_model"] == "deepseek-v4.1-flash"
+    assert sft["student_model"] == "Qwen3-1.7B"
+    assert sft["messages"][0]["role"] == "system"
+    assert sft["messages"][0]["content"] == build_system_prompt("base", "Qwen3-1.7B")
+    assert sft["messages"][1]["content"] == "进程内存还涨不涨？"
+    assert len(sft["parsed_tools"]) == 1
+    assert sft["parsed_tools"][0]["name"] == "get_process_memory_history"
+    assert sft["parsed_tools"][0]["arguments"] == {"samples": 5}
+
+    # Deep copy guarantee: mutating exported messages does not mutate original record.events
+    sft["messages"][1]["content"] = "MUTATED"
+    assert record.events[0]["content"] == original_system
+    assert record.events[1]["content"] == "进程内存还涨不涨？"
+
+
+def test_distill_cases_validates_appends_jsonl_and_reports_counts(tmp_path: Path):
+    seen_profiles: list[str] = []
+
+    def fake_teacher(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        # First call returns tool call based on question, second returns final diagnosis
+        user_text = ""
+        for msg in messages:
+            for part in msg.parts:
+                if getattr(part, "part_kind", None) == "system-prompt":
+                    if "3-Layer Triage Strategy" in str(part.content):
+                        seen_profiles.append("prompt")
+                if getattr(part, "part_kind", None) == "user-prompt":
+                    user_text = str(part.content)
+
+        has_tool_return = any(
+            getattr(part, "part_kind", None) == "tool-return"
+            for msg in messages
+            for part in msg.parts
+        )
+        if not has_tool_return:
+            if "温度" in user_text:
+                return ModelResponse(
+                    parts=[
+                        ToolCallPart(
+                            "collect_service_diagnostics",
+                            {"checks": ["service_health", "jetson_status"]},
+                        )
+                    ]
+                )
+            if "故障" in user_text:
+                raise RuntimeError("teacher API error")
+            return ModelResponse(parts=[ToolCallPart("get_process_memory_history", {"samples": 5})])
+
+        if "温度" in user_text:
+            return ModelResponse(
+                parts=[
+                    ToolCallPart(
+                        "final_result",
+                        {
+                            "status": "thermal_warning",
+                            "action_code": "inspect_hardware",
+                            "evidence_ids": ["E001"],
+                            "summary": "GPU thermal zone at 85.2C.",
+                        },
+                    )
+                ]
+            )
+        # Deliberately mismatch expected_status on case 2
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    "final_result",
+                    {
+                        "status": "healthy",
+                        "action_code": "none",
+                        "evidence_ids": ["E001"],
+                        "summary": "Looks healthy.",
+                    },
+                )
+            ]
+        )
+
+    cases = [
+        {
+            "case_id": "c-accept",
+            "group_id": "grp-1",
+            "question": "检查服务和温度",
+            "scenario": "thermal_warning",
+            "expected_status": "thermal_warning",
+            "required_tools": ["get_service_health", "get_jetson_status"],
+        },
+        {
+            "case_id": "c-mismatch",
+            "group_id": "grp-1",
+            "question": "进程内存还涨不涨？",
+            "scenario": "memory_growth",
+            "expected_status": "memory_growth",
+            "required_tools": ["get_process_memory_history"],
+        },
+        {
+            "case_id": "c-fail",
+            "group_id": "grp-2",
+            "question": "触发故障",
+            "scenario": "healthy",
+            "expected_status": "healthy",
+        },
+    ]
+
+    out_jsonl = tmp_path / "nested" / "sft.jsonl"
+    summary1 = distill_cases(
+        cases=cases,
+        model=FunctionModel(fake_teacher),
+        model_name="deepseek-v4.1-flash",
+        output_jsonl=out_jsonl,
+        student_model_name="Qwen3-1.7B",
+    )
+    assert summary1 == {"total": 3, "accepted": 1, "rejected": 2}
+    assert all(p == "prompt" for p in seen_profiles) and len(seen_profiles) >= 1
+
+    lines = out_jsonl.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    row = json.loads(lines[0])
+    assert row["case_id"] == "c-accept"
+    assert row["group_id"] == "grp-1"
+    assert row["teacher_model"] == "deepseek-v4.1-flash"
+    assert row["student_model"] == "Qwen3-1.7B"
+    assert row["messages"][0]["content"] == build_system_prompt("base", "Qwen3-1.7B")
+    assert row["parsed_tools"][0]["name"] == "collect_service_diagnostics"
+
+    # Calling distill_cases again appends rather than overwriting
+    summary2 = distill_cases(
+        cases=[cases[0]],
+        model=FunctionModel(fake_teacher),
+        model_name="deepseek-v4.1-flash",
+        output_jsonl=out_jsonl,
+        student_model_name="Qwen3-1.7B",
+    )
+    assert summary2 == {"total": 1, "accepted": 1, "rejected": 0}
+    assert len(out_jsonl.read_text(encoding="utf-8").splitlines()) == 2
+
+
+def test_distill_cases_handles_csv_style_fields_and_direct_info_reply(tmp_path: Path):
+    def info_teacher(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    "final_result",
+                    {
+                        "status": "info",
+                        "action_code": "none",
+                        "evidence_ids": [],
+                        "summary": "Read-only Jetson diagnostic agent.",
+                    },
+                )
+            ]
+        )
+
+    out_jsonl = tmp_path / "csv_cases.jsonl"
+    summary = distill_cases(
+        cases=[
+            {
+                "case_id": "csv-1",
+                "group_id": "grp-csv",
+                "user_prompt": "你能做什么？",
+                "gold_status": "info",
+                "required_checks_json": "",
+                "snapshot_json": "",
+            }
+        ],
+        model=FunctionModel(info_teacher),
+        model_name="deepseek-v4.1-flash",
+        output_jsonl=out_jsonl,
+    )
+    assert summary == {"total": 1, "accepted": 1, "rejected": 0}
+    row = json.loads(out_jsonl.read_text(encoding="utf-8").strip())
+    assert row["case_id"] == "csv-1"
+    assert row["group_id"] == "grp-csv"
+    assert row["parsed_tools"] == []
