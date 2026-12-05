@@ -307,8 +307,14 @@ def _normalize_events(system_prompt: str, messages: list[ModelMessage]) -> list[
                     if part.content:
                         text_chunks.append(part.content)
                 elif isinstance(part, ToolCallPart):
-                    args_dict = part.args_as_dict()
-                    args_json = json.dumps(args_dict, ensure_ascii=False)
+                    try:
+                        args_dict = part.args_as_dict(raise_if_invalid=True)
+                        args_json = json.dumps(args_dict, ensure_ascii=False)
+                    except (ValueError, AssertionError, TypeError):
+                        try:
+                            args_json = part.args_as_json_str()
+                        except (ValueError, TypeError):
+                            args_json = _stringify_content(part.args)
                     if part.tool_name == "final_result":
                         final_outputs.append(args_json)
                     else:

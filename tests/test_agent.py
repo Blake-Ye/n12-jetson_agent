@@ -7,7 +7,7 @@ import hashlib
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-from n12_agent.agent import JetsonDeps, create_agent, run_diagnostic
+from n12_agent.agent import JetsonDeps, _normalize_events, create_agent, run_diagnostic
 from n12_agent.prompts import build_system_prompt
 from n12_agent.telemetry import ReplayTelemetry
 
@@ -392,4 +392,72 @@ def test_agent_composite_all_checks_failed_rejects_citing_failed_evidence():
     assert record.retries == 1
     assert record.diagnosis is not None
     assert record.diagnosis.evidence_ids == []
+
+
+def test_agent_recovers_and_normalizes_events_after_malformed_json_tool_call():
+    calls = {"n": 0}
+
+    def fake_llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Syntactically invalid JSON string args that PydanticAI retries
+            return ModelResponse(
+                parts=[ToolCallPart("get_process_memory_history", '{"samples": ')]
+            )
+        if calls["n"] == 2:
+            return ModelResponse(
+                parts=[ToolCallPart("get_process_memory_history", {"samples": 5})]
+            )
+        return ModelResponse(
+            parts=[
+                ToolCallPart(
+                    "final_result",
+                    {
+                        "status": "memory_growth",
+                        "action_code": "inspect_memory",
+                        "evidence_ids": ["E001"],
+                        "summary": "RSS rose steadily across 5 samples.",
+                    },
+                )
+            ]
+        )
+
+    record = run_diagnostic(
+        question="看看进程内存趋势",
+        model=FunctionModel(fake_llm),
+        model_name="fake",
+        telemetry=ReplayTelemetry("memory_growth"),
+        profile="base",
+        backend="test",
+    )
+    assert record.outcome == "answered"
+    assert record.diagnosis is not None
+    assert record.diagnosis.status == "memory_growth"
+    assert record.retries == 1
+    assert record.tool_calls == 1
+    tool_call_turns = [
+        e
+        for e in record.events
+        if e.get("role") == "assistant" and e.get("tool_calls")
+    ]
+    assert len(tool_call_turns) == 2
+    assert "samples" in tool_call_turns[0]["tool_calls"][0]["function"]["arguments"]
+
+    # Also verify _normalize_events directly against non-object JSON and unserializable args
+    events = _normalize_events(
+        "sys",
+        [
+            ModelResponse(
+                parts=[
+                    ToolCallPart("get_process_memory_history", "[1, 2]"),
+                    ToolCallPart("get_service_health", {"bad": object()}),
+                ]
+            )
+        ],
+    )
+    assert events[0] == {"role": "system", "content": "sys"}
+    assert len(events[1]["tool_calls"]) == 2
+    assert isinstance(events[1]["tool_calls"][0]["function"]["arguments"], str)
+    assert isinstance(events[1]["tool_calls"][1]["function"]["arguments"], str)
+
 
