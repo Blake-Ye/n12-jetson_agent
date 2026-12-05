@@ -538,3 +538,23 @@ def test_run_diagnostic_preserves_evidence_id_order_for_parallel_tools():
     assert [step["evidence_id"] for step in record.path] == ["E001", "E002"]
 
 
+def test_agent_enforces_max_tool_calls_limit():
+    def runaway_llm(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[ToolCallPart("get_service_health", {})])
+
+    record = run_diagnostic(
+        question="你有什么工具",
+        model=FunctionModel(runaway_llm),
+        model_name="fake",
+        telemetry=ReplayTelemetry("healthy"),
+        profile="base",
+        backend="test",
+        max_tool_calls=5,
+        max_requests=8,
+    )
+    assert record.outcome == "failed"
+    assert record.tool_calls == 5
+    assert record.failure is not None
+    assert record.failure["type"] == "UsageLimitExceeded"
+
+

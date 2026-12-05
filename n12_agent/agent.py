@@ -12,6 +12,7 @@ from typing import Annotated, Any, Callable, Literal
 
 from pydantic import Field
 from pydantic_ai import Agent, ModelRetry, RunContext
+from pydantic_ai.usage import UsageLimits
 from pydantic_ai.messages import (
     ModelMessage,
     ModelRequest,
@@ -366,6 +367,10 @@ def _normalize_events(system_prompt: str, messages: list[ModelMessage]) -> list[
     return events
 
 
+DEFAULT_MAX_TOOL_CALLS = 5
+DEFAULT_MAX_REQUESTS = 8
+
+
 def run_diagnostic(
     question: str,
     model: Any,
@@ -376,6 +381,8 @@ def run_diagnostic(
     backend: str = "local",
     max_retries: int = 2,
     group_id: str | None = None,
+    max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
+    max_requests: int = DEFAULT_MAX_REQUESTS,
 ) -> RunRecord:
     """Execute one diagnostic run and return a complete RunRecord."""
     system_prompt = build_system_prompt(profile, model_name)
@@ -390,9 +397,13 @@ def run_diagnostic(
     run_id = f"run-{uuid.uuid4().hex[:12]}"
     telemetry_source = getattr(telemetry, "source", "unknown")
 
+    usage_limits = UsageLimits(
+        tool_calls_limit=max_tool_calls,
+        request_limit=max_requests,
+    )
     started = time.perf_counter()
     try:
-        result = agent.run_sync(question, deps=deps)
+        result = agent.run_sync(question, deps=deps, usage_limits=usage_limits)
     except Exception as exc:
         elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
         observations = deps.sorted_observations()
