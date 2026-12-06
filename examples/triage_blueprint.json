@@ -1,0 +1,25 @@
+[
+  {
+    "group_id": "service-rss-triage",
+    "question": "Check if the service responds. If it does, take ten RSS samples and tell me if memory keeps rising.",
+    "variants": [
+      {
+        "scenario": "service_unresponsive",
+        "expected_status": "service_unresponsive",
+        "expected_action_code": "inspect_service",
+        "expected_calls": [
+          {"tool": "get_service_health", "args": {}, "expect": {"state": "unavailable"}, "cite": true}
+        ]
+      },
+      {
+        "scenario": "memory_growth",
+        "expected_status": "memory_growth",
+        "expected_action_code": "inspect_memory",
+        "expected_calls": [
+          {"tool": "get_service_health", "args": {}, "expect": {"http_status": 200}},
+          {"tool": "get_process_memory_history", "args": {"samples": 10}, "expect": {"delta_kib": 63000}, "cite": true}
+        ]
+      }
+    ]
+  }
+]

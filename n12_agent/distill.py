@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -326,6 +327,32 @@ def _validate_expected_tool_args(
     return True, "ok"
 
 
+def _call_signature(tool: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    effective = {**_TOOL_DEFAULTS.get(tool, {}), **args}
+    if tool == "collect_service_diagnostics":
+        effective["checks"] = sorted(effective["checks"])
+    return tool, effective
+
+
+def _validate_expected_calls(
+    record: RunRecord, expected_calls: list[dict[str, Any]]
+) -> tuple[bool, str]:
+    if not record.events or record.events[-1]["role"] != "assistant":
+        return False, "diagnosis must follow the final tool result"
+    expected = [[_call_signature(call["tool"], call["args"])] for call in expected_calls]
+    actual = [
+        [
+            _call_signature(call["function"]["name"], json.loads(call["function"]["arguments"]))
+            for call in event["tool_calls"]
+        ]
+        for event in record.events
+        if event.get("tool_calls")
+    ]
+    if actual != expected:
+        return False, f"tool call sequence mismatch: expected {expected!r}, got {actual!r}"
+    return True, "ok"
+
+
 def validate_distill_record(
     record: RunRecord,
     expected_status: str | list[str] | tuple[str, ...] | None = None,
@@ -334,6 +361,7 @@ def validate_distill_record(
     expected_action_code: str | list[str] | tuple[str, ...] | None = None,
     max_tool_calls: int | None = None,
     expected_tool_args: dict[str, dict[str, Any]] | None = None,
+    expected_calls: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, str]:
     """Validate a teacher RunRecord for distillation quality and grounding."""
     if record.outcome not in _VALID_OUTCOMES:
@@ -400,9 +428,22 @@ def validate_distill_record(
         if not ok_args:
             return False, reason_args
 
-    ok_nums, reason_nums = _validate_summary_numbers(record)
-    if not ok_nums:
-        return False, reason_nums
+    if expected_calls is not None:
+        ok_calls, reason_calls = _validate_expected_calls(record, expected_calls)
+        if not ok_calls:
+            return False, reason_calls
+        missing_citations = [
+            observation.evidence_id
+            for call, observation in zip(expected_calls, record.observations)
+            if call.get("cite") and observation.evidence_id not in record.diagnosis.evidence_ids
+        ]
+        if missing_citations:
+            return False, f"missing required evidence: {missing_citations}"
+
+    if expected_calls is None or expected_status is not None:
+        ok_nums, reason_nums = _validate_summary_numbers(record)
+        if not ok_nums:
+            return False, reason_nums
 
     return True, "ok"
 
@@ -542,16 +583,19 @@ def distill_cases(
                 backend=case_backend,
                 group_id=group_id,
             )
-            ok, _ = validate_distill_record(
+            ok, reason = validate_distill_record(
                 record,
                 expected_status=expected_status,
                 required_tools=required_tools,
                 expected_action_code=expected_action_code,
                 max_tool_calls=max_tool_calls,
                 expected_tool_args=expected_tool_args,
+                expected_calls=case.get("expected_calls"),
             )
             if not ok:
                 rejected += 1
+                if case.get("expected_calls") is not None:
+                    print(f"{case_id}: {reason}", file=sys.stderr)
                 continue
 
             sft_record = export_sft_record(

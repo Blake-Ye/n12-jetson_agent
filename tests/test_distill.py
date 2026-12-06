@@ -5,12 +5,64 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
 from n12_agent.distill import distill_cases, export_sft_record, validate_distill_record
 from n12_agent.prompts import build_system_prompt
 from n12_agent.schemas import DiagnosisOutput, RunRecord, ToolObservation
+
+
+HEALTH_CALL = ("get_service_health", {})
+TEN_RSS_SAMPLES = ("get_process_memory_history", {"samples": 10})
+
+
+@pytest.mark.parametrize(
+    ("rounds", "status", "answer_mode", "accepted"),
+    [
+        pytest.param([[HEALTH_CALL], [TEN_RSS_SAMPLES]], "memory_growth", "normal", 1, id="correct"),
+        pytest.param([[TEN_RSS_SAMPLES], [HEALTH_CALL]], "memory_growth", "normal", 0, id="wrong-order"),
+        pytest.param([[HEALTH_CALL, TEN_RSS_SAMPLES]], "memory_growth", "normal", 0, id="same-round"),
+        pytest.param(
+            [[HEALTH_CALL], [("get_process_memory_history", {"samples": 5})]],
+            "memory_growth", "normal", 0, id="wrong-samples",
+        ),
+        pytest.param(
+            [[HEALTH_CALL], [TEN_RSS_SAMPLES], [("get_jetson_status", {})]],
+            "memory_growth", "normal", 0, id="extra-tool",
+        ),
+        pytest.param([[HEALTH_CALL], [TEN_RSS_SAMPLES]], "healthy", "normal", 0, id="wrong-diagnosis"),
+        pytest.param([[HEALTH_CALL], [TEN_RSS_SAMPLES]], "memory_growth", "early", 0, id="premature-answer"),
+        pytest.param([[HEALTH_CALL], [TEN_RSS_SAMPLES]], "memory_growth", "health-only", 0, id="missing-rss-evidence"),
+    ],
+)
+def test_distill_cases_enforces_blueprint_calls(tmp_path, rounds, status, answer_mode, accepted):
+    responses = [[ToolCallPart(tool, args) for tool, args in calls] for calls in rounds]
+    answer = ToolCallPart("final_result", {
+        "status": status,
+        "action_code": "inspect_memory",
+        "evidence_ids": ["E001", "E002"] if answer_mode == "normal" else ["E001"],
+        "summary": "The readings were collected.",
+    })
+    if answer_mode == "early":
+        responses[-1].append(answer)
+    else:
+        responses.append([answer])
+    turns = iter(responses)
+    model = FunctionModel(lambda messages, info: ModelResponse(parts=next(turns)))
+    case = {
+        "question": "Check service health first, then take ten RSS samples if it responds.",
+        "scenario": "memory_growth",
+        "expected_status": "memory_growth",
+        "expected_action_code": "inspect_memory",
+        "expected_calls": [
+            {"tool": "get_service_health", "args": {}},
+            {"tool": "get_process_memory_history", "args": {"samples": 10}, "cite": True},
+        ],
+    }
+    stats = distill_cases([case], model, "teacher", tmp_path / "sft.jsonl", backend="test")
+    assert stats == {"total": 1, "accepted": accepted, "rejected": 1 - accepted}
 
 
 def _sample_record(
