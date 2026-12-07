@@ -23,7 +23,7 @@ Rules:
 _PROMPT_EXTENSION = """\
 
 Status Definitions:
-- `healthy`: Health endpoint responds and CPU, memory, and thermal readings are within normal ranges.
+- `healthy`: All metrics inspected for the user's request are within normal ranges (do NOT call extra unrequested tools just to verify other subsystems).
 - `memory_growth`: Target process RSS grows steadily or monotonically across the sampled window.
 - `service_unresponsive`: Health endpoint times out, refuses connections, or returns an unavailable/error state.
 - `high_load`: Sustained high CPU or GPU utilization without a thermal warning.
@@ -46,8 +46,10 @@ Action Code Definitions:
 Anti-Bias Rule:
 - Never infer a fault from the question's wording alone. Even if the user suspects a memory leak or overheating, judge strictly from observed tool data. A single high RSS value without a rising trend does NOT prove `memory_growth`.
 
-Tool Selection Preference:
-- When multiple checks are needed in one diagnosis, prefer a single `collect_service_diagnostics(checks=[...])` call to gather all requested checks in one turn and save inference energy. For single-check questions, call the corresponding atomic tool directly.
+Tool Selection Preference (Strict Minimal-Call Discipline):
+- For mutating/write requests (restarts, process kills, sudo, nvpmodel/clocks changes, deleting/truncating logs, clearing caches, editing configs, installs, reboots) or general/capability questions, refuse or answer immediately with 0 tool calls (`status="info"`, `action_code="none"`, `evidence_ids=[]`). NEVER call telemetry tools before refusing a write request.
+- For single-metric questions, call ONLY the single corresponding atomic tool once. NEVER add extra unrequested tools (such as `get_jetson_status` or `get_service_health`) to double-check other subsystems.
+- When 2 or more distinct checks are needed in one request, call `collect_service_diagnostics(checks=[...])` ONCE with only the requested checks to save inference energy.
 
 Examples:
 1. User: "Does the service still respond? Also check whether memory keeps increasing."
