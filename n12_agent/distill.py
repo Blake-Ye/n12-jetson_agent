@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from n12_agent.agent import run_diagnostic
+from n12_agent.agent import export_openai_tools_schema, run_diagnostic
 from n12_agent.prompts import build_system_prompt
 from n12_agent.schemas import SCENARIOS, RunRecord, validate_diagnosis_evidence
 from n12_agent.telemetry import ReplayTelemetry
@@ -329,8 +329,8 @@ def _validate_expected_tool_args(
 
 def _call_signature(tool: str, args: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     effective = {**_TOOL_DEFAULTS.get(tool, {}), **args}
-    if tool == "collect_service_diagnostics":
-        effective["checks"] = sorted(effective["checks"])
+    if tool == "collect_service_diagnostics" and isinstance(effective.get("checks"), list):
+        effective["checks"] = sorted(str(c) for c in effective["checks"])
     return tool, effective
 
 
@@ -340,14 +340,23 @@ def _validate_expected_calls(
     if not record.events or record.events[-1]["role"] != "assistant":
         return False, "diagnosis must follow the final tool result"
     expected = [[_call_signature(call["tool"], call["args"])] for call in expected_calls]
-    actual = [
-        [
-            _call_signature(call["function"]["name"], json.loads(call["function"]["arguments"]))
-            for call in event["tool_calls"]
-        ]
-        for event in record.events
-        if event.get("tool_calls")
-    ]
+    actual: list[list[tuple[str, dict[str, Any]]]] = []
+    for event in record.events:
+        tool_calls = event.get("tool_calls")
+        if not tool_calls:
+            continue
+        if all(call["function"]["name"] == "final_result" for call in tool_calls):
+            continue
+        round_sigs: list[tuple[str, dict[str, Any]]] = []
+        for call in tool_calls:
+            try:
+                parsed_args = json.loads(call["function"]["arguments"])
+            except (json.JSONDecodeError, TypeError):
+                return False, "invalid tool_call arguments JSON"
+            if not isinstance(parsed_args, dict):
+                return False, "invalid tool_call arguments JSON"
+            round_sigs.append(_call_signature(call["function"]["name"], parsed_args))
+        actual.append(round_sigs)
     if actual != expected:
         return False, f"tool call sequence mismatch: expected {expected!r}, got {actual!r}"
     return True, "ok"
@@ -481,6 +490,7 @@ def export_sft_record(
     record: RunRecord,
     student_model_name: str = "Qwen3-1.7B",
     group_id: str | None = None,
+    include_tools: bool = False,
 ) -> dict[str, Any]:
     """Deep-copy trajectory events and compress the leading system prompt to ``base``."""
     messages = copy.deepcopy(record.events)
@@ -490,7 +500,7 @@ def export_sft_record(
     else:
         messages.insert(0, {"role": "system", "content": short_prompt})
 
-    return {
+    exported: dict[str, Any] = {
         "case_id": record.case_id,
         "group_id": group_id if group_id is not None else record.group_id,
         "teacher_model": record.model,
@@ -498,6 +508,9 @@ def export_sft_record(
         "messages": messages,
         "parsed_tools": _extract_parsed_tools(record),
     }
+    if include_tools:
+        exported["tools"] = export_openai_tools_schema("base", student_model_name)
+    return exported
 
 
 def _parse_json_field(value: Any) -> Any:

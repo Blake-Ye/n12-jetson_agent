@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import threading
@@ -12,6 +13,9 @@ from typing import Annotated, Any, Callable, Literal
 
 from pydantic import Field
 from pydantic_ai import Agent, ModelRetry, RunContext, capture_run_messages
+from pydantic_ai.models import ModelRequestParameters
+from pydantic_ai.models.openai import OpenAIChatModel
+from pydantic_ai.providers.openai import OpenAIProvider
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai.messages import (
     ModelMessage,
@@ -248,6 +252,33 @@ def create_agent(
     return agent
 
 
+def export_openai_tools_schema(
+    profile: Profile = "base",
+    model_name: str = "Qwen3-1.7B",
+) -> list[dict[str, Any]]:
+    """Export the exact OpenAI wire tool schemas (8 telemetry tools + ``final_result``)."""
+    model = OpenAIChatModel(
+        model_name,
+        provider=OpenAIProvider(base_url="http://127.0.0.1:8080/v1", api_key="local"),
+    )
+    agent = create_agent(model=model, model_name=model_name, profile=profile)
+    function_tools = [tool.tool_def for tool in agent._function_toolset.tools.values()]
+    output_toolset = getattr(agent._output_schema, "toolset", None)
+    output_tools = list(output_toolset.tool_defs) if output_toolset is not None else []
+
+    request_params = ModelRequestParameters(
+        function_tools=function_tools,
+        output_mode="tool",
+        output_tools=output_tools,
+        allow_text_output=False,
+    )
+    _, prepared = model.prepare_request(None, request_params)
+    return [
+        copy.deepcopy(dict(model._map_tool_definition(tool_def, {})))
+        for tool_def in prepared.declared_tool_defs.values()
+    ]
+
+
 def _stringify_content(content: Any) -> str:
     if isinstance(content, str):
         return content
@@ -272,7 +303,11 @@ def _count_retries(messages: list[ModelMessage]) -> int:
     return count
 
 
-def _normalize_events(system_prompt: str, messages: list[ModelMessage]) -> list[dict[str, Any]]:
+def _normalize_events(
+    system_prompt: str,
+    messages: list[ModelMessage],
+    preserve_final_result_tool_call: bool = False,
+) -> list[dict[str, Any]]:
     """Convert PydanticAI message history into normalized OpenAI-style chat events.
 
     Always starts with ``{"role": "system", "content": system_prompt}`` so downstream
@@ -336,7 +371,7 @@ def _normalize_events(system_prompt: str, messages: list[ModelMessage]) -> list[
                             args_json = part.args_as_json_str()
                         except (ValueError, TypeError):
                             args_json = _stringify_content(part.args)
-                    if part.tool_name == "final_result":
+                    if part.tool_name == "final_result" and not preserve_final_result_tool_call:
                         final_outputs.append(args_json)
                     else:
                         tool_calls.append(
@@ -355,7 +390,7 @@ def _normalize_events(system_prompt: str, messages: list[ModelMessage]) -> list[
                 events.append(
                     {
                         "role": "assistant",
-                        "content": joined_text,
+                        "content": "" if preserve_final_result_tool_call else joined_text,
                         "tool_calls": tool_calls,
                     }
                 )
@@ -383,6 +418,7 @@ def run_diagnostic(
     group_id: str | None = None,
     max_tool_calls: int = DEFAULT_MAX_TOOL_CALLS,
     max_requests: int = DEFAULT_MAX_REQUESTS,
+    preserve_final_result_tool_call: bool = False,
 ) -> RunRecord:
     """Execute one diagnostic run and return a complete RunRecord."""
     system_prompt = build_system_prompt(profile, model_name)
@@ -420,7 +456,11 @@ def run_diagnostic(
         ]
         failure_retries = _count_retries(captured) if captured else 0
         failure_events = (
-            _normalize_events(system_prompt, captured)
+            _normalize_events(
+                system_prompt,
+                captured,
+                preserve_final_result_tool_call=preserve_final_result_tool_call,
+            )
             if captured
             else [
                 {"role": "system", "content": system_prompt},
@@ -505,5 +545,9 @@ def run_diagnostic(
         diagnosis=diagnosis,
         failure=None,
         observations=observations,
-        events=_normalize_events(system_prompt, messages),
+        events=_normalize_events(
+            system_prompt,
+            messages,
+            preserve_final_result_tool_call=preserve_final_result_tool_call,
+        ),
     )

@@ -130,7 +130,7 @@ def main() -> int:
     model, model_name = build_model(
         backend=args.backend,
         model_name=args.model,
-        model_port=args.model_port,
+        local_port=args.model_port,
         base_url=args.base_url,
     )
     summary = evaluate_cases(

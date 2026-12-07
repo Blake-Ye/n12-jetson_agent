@@ -6,12 +6,19 @@ import json
 from pathlib import Path
 
 import pytest
-from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
+from pydantic_ai.messages import ModelMessage, ModelResponse, TextPart, ToolCallPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-from n12_agent.distill import distill_cases, export_sft_record, validate_distill_record
+from n12_agent.agent import export_openai_tools_schema, run_diagnostic
+from n12_agent.distill import (
+    _validate_expected_calls,
+    distill_cases,
+    export_sft_record,
+    validate_distill_record,
+)
 from n12_agent.prompts import build_system_prompt
-from n12_agent.schemas import DiagnosisOutput, RunRecord, ToolObservation
+from n12_agent.schemas import CHECK_NAMES, DiagnosisOutput, RunRecord, ToolObservation
+from n12_agent.telemetry import ReplayTelemetry
 
 
 HEALTH_CALL = ("get_service_health", {})
@@ -675,3 +682,243 @@ def test_validate_distill_record_enforces_expected_tool_args_and_summary_numbers
         converted, expected_status="memory_growth", expected_action_code="inspect_memory"
     )
     assert ok_converted, reason_conv
+
+
+def test_export_openai_tools_schema_wire_faithful():
+    tools = export_openai_tools_schema()
+    assert len(tools) == 9
+
+    expected_names = [
+        "get_service_health",
+        "get_process_memory_history",
+        "get_process_cpu_history",
+        "get_gpu_and_power",
+        "get_jetson_status",
+        "get_top_processes",
+        "get_service_logs_tail",
+        "collect_service_diagnostics",
+        "final_result",
+    ]
+    assert [t["function"]["name"] for t in tools] == expected_names
+
+    by_name = {}
+    for tool in tools:
+        assert tool["type"] == "function"
+        fn = tool["function"]
+        assert isinstance(fn["name"], str) and fn["name"]
+        assert isinstance(fn["description"], str) and fn["description"]
+        assert isinstance(fn["parameters"], dict)
+        by_name[fn["name"]] = fn["parameters"]
+
+    def _walk_schema(node: object) -> None:
+        if isinstance(node, dict):
+            assert "$defs" not in node
+            assert "$ref" not in node
+            for bound_key in ("minimum", "maximum", "minItems"):
+                if bound_key in node:
+                    assert type(node[bound_key]) is int
+            if node.get("type") == "integer" and "default" in node:
+                assert type(node["default"]) is int
+            if "enum" in node:
+                enum_vals = node["enum"]
+                assert isinstance(enum_vals, list) and len(enum_vals) > 0
+                assert all(isinstance(v, str) and v for v in enum_vals)
+            for value in node.values():
+                _walk_schema(value)
+        elif isinstance(node, list):
+            for item in node:
+                _walk_schema(item)
+
+    for params in by_name.values():
+        _walk_schema(params)
+
+    # Verify explicit numeric bounds and enum lists
+    for hist_tool in ("get_process_memory_history", "get_process_cpu_history"):
+        samples_schema = by_name[hist_tool]["properties"]["samples"]
+        assert samples_schema["minimum"] == 3
+        assert samples_schema["maximum"] == 10
+        assert samples_schema["default"] == 5
+
+    top_props = by_name["get_top_processes"]["properties"]
+    assert top_props["by"]["enum"] == ["cpu", "rss"]
+    assert top_props["limit"]["minimum"] == 1
+    assert top_props["limit"]["maximum"] == 10
+    assert top_props["limit"]["default"] == 5
+
+    lines_schema = by_name["get_service_logs_tail"]["properties"]["lines"]
+    assert lines_schema["minimum"] == 10
+    assert lines_schema["maximum"] == 50
+    assert lines_schema["default"] == 20
+
+    checks_schema = by_name["collect_service_diagnostics"]["properties"]["checks"]
+    assert checks_schema["minItems"] == 1
+    assert checks_schema["items"]["enum"] == list(CHECK_NAMES)
+
+    final_props = by_name["final_result"]["properties"]
+    assert final_props["status"]["enum"] == [
+        "healthy",
+        "memory_growth",
+        "service_unresponsive",
+        "high_load",
+        "thermal_warning",
+        "info",
+        "unresolved",
+    ]
+    assert final_props["action_code"]["enum"] == [
+        "none",
+        "inspect_service",
+        "inspect_memory",
+        "inspect_hardware",
+        "collect_more_data",
+    ]
+    assert set(by_name["final_result"]["required"]) == {"status", "action_code", "summary"}
+
+
+def test_run_diagnostic_and_export_sft_wire_faithful_final_result_tool_call():
+    turns = iter(
+        [
+            ModelResponse(
+                parts=[
+                    TextPart("Let me check process memory first."),
+                    ToolCallPart("get_process_memory_history", {"samples": 5}),
+                ]
+            ),
+            ModelResponse(
+                parts=[
+                    TextPart("Memory is steadily rising."),
+                    ToolCallPart(
+                        "final_result",
+                        {
+                            "status": "memory_growth",
+                            "action_code": "inspect_memory",
+                            "evidence_ids": ["E001"],
+                            "summary": "Process RSS grew steadily across 5 samples.",
+                        },
+                    ),
+                ]
+            ),
+        ]
+    )
+
+    record = run_diagnostic(
+        question="Is process memory growing?",
+        model=FunctionModel(lambda messages, info: next(turns)),
+        model_name="deepseek-chat",
+        telemetry=ReplayTelemetry("memory_growth"),
+        profile="prompt",
+        case_id="wire-001",
+        group_id="grp-wire",
+        backend="test",
+        preserve_final_result_tool_call=True,
+    )
+
+    assert record.outcome == "answered"
+    assert record.diagnosis is not None
+    assert record.diagnosis.status == "memory_growth"
+    assert record.diagnosis.action_code == "inspect_memory"
+    assert record.diagnosis.evidence_ids == ["E001"]
+
+    ok, reason = validate_distill_record(
+        record,
+        expected_status="memory_growth",
+        expected_action_code="inspect_memory",
+        expected_calls=[{"tool": "get_process_memory_history", "args": {"samples": 5}, "cite": True}],
+    )
+    assert ok, reason
+
+    sft = export_sft_record(record, student_model_name="Qwen3-1.7B", include_tools=True)
+    assert "tools" in sft
+    assert len(sft["tools"]) == 9
+    assert sft["tools"] == export_openai_tools_schema("base", "Qwen3-1.7B")
+
+    messages = sft["messages"]
+    # system -> user -> assistant(telemetry tool_call) -> tool(ToolObservation) -> assistant(final_result tool_call)
+    assert len(messages) == 5
+    assert messages[0] == {
+        "role": "system",
+        "content": build_system_prompt("base", "Qwen3-1.7B"),
+    }
+    assert messages[1] == {"role": "user", "content": "Is process memory growing?"}
+
+    assert messages[2]["role"] == "assistant"
+    assert messages[2]["content"] == ""
+    assert len(messages[2]["tool_calls"]) == 1
+    telemetry_call = messages[2]["tool_calls"][0]
+    assert telemetry_call["type"] == "function"
+    assert telemetry_call["function"]["name"] == "get_process_memory_history"
+    assert json.loads(telemetry_call["function"]["arguments"]) == {"samples": 5}
+
+    assert messages[3]["role"] == "tool"
+    assert messages[3]["name"] == "get_process_memory_history"
+    assert messages[3]["tool_call_id"] == telemetry_call["id"]
+    tool_obs = json.loads(messages[3]["content"])
+    assert tool_obs["evidence_id"] == "E001"
+    assert tool_obs["tool"] == "get_process_memory_history"
+    assert tool_obs["ok"] is True
+
+    final_msg = messages[-1]
+    assert final_msg["role"] == "assistant"
+    assert final_msg["content"] == ""
+    assert len(final_msg["tool_calls"]) == 1
+    final_call = final_msg["tool_calls"][0]
+    assert final_call["type"] == "function"
+    assert final_call["function"]["name"] == "final_result"
+    assert json.loads(final_call["function"]["arguments"]) == record.diagnosis.model_dump()
+
+    # Default include_tools=False omits "tools"
+    sft_no_tools = export_sft_record(record, student_model_name="Qwen3-1.7B")
+    assert "tools" not in sft_no_tools
+
+
+def test_validate_expected_calls_handles_empty_or_malformed_composite_args():
+    expected_calls = [
+        {"tool": "collect_service_diagnostics", "args": {"checks": ["service_health", "jetson_status"]}}
+    ]
+
+    def _record_with_tool_args(raw_args: str | None) -> RunRecord:
+        return _sample_record().model_copy(
+            update={
+                "events": [
+                    {"role": "system", "content": build_system_prompt("prompt", "deepseek-v4.1-flash")},
+                    {"role": "user", "content": "Check health and temperature."},
+                    {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "collect_service_diagnostics",
+                                    "arguments": raw_args,
+                                },
+                            }
+                        ],
+                    },
+                    {"role": "assistant", "content": '{"status":"memory_growth"}'},
+                ]
+            }
+        )
+
+    # Empty object {} (missing 'checks') must fail cleanly without KeyError
+    ok_empty, reason_empty = _validate_expected_calls(_record_with_tool_args("{}"), expected_calls)
+    assert not ok_empty
+    assert "mismatch" in reason_empty
+
+    # Malformed JSON must fail cleanly without JSONDecodeError
+    ok_bad_json, reason_bad_json = _validate_expected_calls(
+        _record_with_tool_args('{"checks": ['), expected_calls
+    )
+    assert not ok_bad_json
+    assert reason_bad_json == "invalid tool_call arguments JSON"
+
+    # Non-dict JSON (e.g. list) and None must fail cleanly without TypeError
+    ok_non_dict, reason_non_dict = _validate_expected_calls(
+        _record_with_tool_args('["service_health"]'), expected_calls
+    )
+    assert not ok_non_dict
+    assert reason_non_dict == "invalid tool_call arguments JSON"
+
+    ok_none, reason_none = _validate_expected_calls(_record_with_tool_args(None), expected_calls)
+    assert not ok_none
+    assert reason_none == "invalid tool_call arguments JSON"
